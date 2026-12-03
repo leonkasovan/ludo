@@ -49,6 +49,11 @@ void task_queue_destroy(TaskQueue *q);
 void task_queue_push(TaskQueue *q, const char *url);
 void task_queue_push_task(TaskQueue *q, const URLTask *task);
 
+/* Producer — never blocks.  Returns 1 when the task was queued, 0 when the
+   queue was full or shut down.  Used by callers that must not stall
+   (e.g. the Lua ludo.addURL API). */
+int  task_queue_try_push_task(TaskQueue *q, const URLTask *task);
+
 /* Consumer (worker thread) — blocks if empty; returns 0 on shutdown */
 int  task_queue_pop(TaskQueue *q, URLTask *out);
 

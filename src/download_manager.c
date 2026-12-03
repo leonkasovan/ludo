@@ -15,9 +15,13 @@
 #ifdef _WIN32
 #include <sys/stat.h>
 #include <direct.h>
+#include <io.h>
+#include <fcntl.h>
 #define dm_mkdir(p) _mkdir(p)
 #else
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #define dm_mkdir(p) mkdir(p, 0755)
 #endif
 
@@ -126,6 +130,7 @@ typedef struct {
     HeaderCtx *header_ctx;
     const char *path;
     int     resume_checked;
+    int64_t attempt_bytes;          /* bytes written during this attempt */
 } WriteCtx;
 
 /* Context for the response-header callback */
@@ -425,8 +430,7 @@ static void probe_download_head(const char *url, HeaderCtx *hctx, const char *co
     curl_easy_cleanup(head);
 }
 
-static int download_should_retry(CURLcode res, long http_code) {
-    if (res == CURLE_OPERATION_TIMEDOUT ||
+static int download_should_retry(CURLcode res, long http_code) {    if (res == CURLE_OPERATION_TIMEDOUT ||
         res == CURLE_COULDNT_CONNECT ||
         res == CURLE_COULDNT_RESOLVE_HOST ||
         res == CURLE_GOT_NOTHING ||
@@ -458,6 +462,8 @@ static int dm_stat_utf8(const char *path, struct _stat64 *st) {
     return rv;
 }
 
+/* Replace a destination the caller owns.  Used by the persistence layer, where
+   overwriting the existing database/archive is the intended behaviour. */
 static int dm_rename_utf8(const char *old_path, const char *new_path) {
     int rv;
     wchar_t *wold = utf8_to_wide_dup(old_path);
@@ -471,7 +477,9 @@ static int dm_rename_utf8(const char *old_path, const char *new_path) {
     rv = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING);
     free(wold);
     free(wnew);
-    return rv;
+    /* Normalise to the POSIX convention (0 = success) so callers can test a
+       single meaning on every platform. */
+    return rv ? 0 : -1;
 }
 
 static int dm_remove_utf8(const char *path) {
@@ -628,6 +636,16 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
         ctx->bytes_since_last_flush = 0;
     }
     
+    /* Bytes this callback has added to the file in this attempt.  The total on
+       disk is used as the resume provenance, so a file we did not write is
+       never mistaken for a partial download. */
+    ctx->attempt_bytes += (int64_t)bytes_written;
+    if (ctx->download) {
+        int64_t on_disk = ctx->resume_offset + ctx->attempt_bytes;
+        if (ctx->resume_offset == 0 || ctx->resume_checked)
+            ctx->download->resume_bytes = on_disk;
+    }
+
     if (written != nmemb) {
         dm_log("[write_cb] id=%d fwrite partial: expected %zu, wrote %zu",
                ctx->download_id, nmemb, written);
@@ -671,6 +689,84 @@ static void ensure_directory(const char *full_path) {
     dm_mkdir(buf);
 }
 
+/* Create a file that must not already exist.  Returns NULL with errno set to
+   EEXIST when the name is taken.  Using exclusive creation makes "is this name
+   free?" and "claim it" a single step, so two workers cannot both decide the
+   same name is available. */
+static FILE *open_exclusive_utf8(const char *path) {
+#ifdef _WIN32
+    int fd;
+    wchar_t *wpath = utf8_to_wide_dup(path);
+    if (!wpath) return NULL;
+    fd = _wopen(wpath, _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY,
+                _S_IREAD | _S_IWRITE);
+    free(wpath);
+    if (fd < 0) return NULL;
+    return _fdopen(fd, "wb");
+#else
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (fd < 0) return NULL;
+    return fdopen(fd, "wb");
+#endif
+}
+
+/* Build "dir/name.ext", "dir/name (1).ext", ... and claim the first name that
+   does not exist yet, atomically.  On success the caller owns the returned
+   stream, `filename` holds the claimed basename, and `out_path` its full path.
+   The caller must have already excluded "use the existing file" (resume). */
+static FILE *open_with_available_name(const char *dir, const char *sep,
+                                      char *filename, size_t filename_sz,
+                                      char *out_path, size_t out_sz) {
+    char base[384];
+    char ext[64] = "";
+    char candidate[448];
+    char full_name[512];
+    char *dot;
+
+    strncpy(base, filename, sizeof(base) - 1);
+    base[sizeof(base) - 1] = '\0';
+
+    dot = strrchr(base, '.');
+    if (dot && dot != base) {
+        strncpy(ext, dot, sizeof(ext) - 1);
+        ext[sizeof(ext) - 1] = '\0';
+        *dot = '\0';
+    }
+
+    for (int i = 0; i < 1000; i++) {
+        char try_path[2048];
+        FILE *fp;
+
+        if (i == 0)
+            snprintf(candidate, sizeof(candidate), "%s", base);
+        else
+            snprintf(candidate, sizeof(candidate), "%s (%d)", base, i);
+
+        snprintf(full_name, sizeof(full_name), "%s%s", candidate, ext);
+        snprintf(try_path, sizeof(try_path), "%s%s%s", dir, sep, full_name);
+
+        fp = open_exclusive_utf8(try_path);
+        if (fp) {
+            snprintf(filename, filename_sz, "%s", full_name);
+            snprintf(out_path, out_sz, "%s", try_path);
+            return fp;
+        }
+        if (errno != EEXIST) {
+            /* Not a name collision (permissions, missing directory, ...):
+               report it through the usual open-failure path instead of
+               silently walking the suffix list. */
+            if (i == 0) {
+                snprintf(filename, filename_sz, "%s", full_name);
+                snprintf(out_path, out_sz, "%s", try_path);
+            }
+            return NULL;
+        }
+    }
+
+    errno = EEXIST;
+    return NULL;
+}
+
 static void perform_download(Download *d) {
     const LudoConfig *cfg = ludo_config_get();
     const char *sep = "";
@@ -681,6 +777,7 @@ static void perform_download(Download *d) {
     long http_code = 0;
     int transfer_success = 0;
     int should_skip;
+    char final_filename_from_header[512] = {0};
     int max_attempts = cfg ? (cfg->max_download_retry + 1) : 1;
 
     dm_log("[perform_download] id=%d url=%s", d->status.id, d->url);
@@ -756,32 +853,56 @@ static void perform_download(Download *d) {
 #else
             struct stat st;
 #endif
-            if (dm_stat_utf8(path, &st) == 0 && st.st_size > 0) {
-                if (hctx.content_length > 0 && (int64_t)st.st_size == hctx.content_length) {
-                    ProgressUpdate upd = {0};
-                    ludo_mutex_lock(&g_mgr.list_mutex);
-                    d->status.downloaded_bytes = (int64_t)st.st_size;
-                    d->status.total_bytes = (int64_t)st.st_size;
-                    d->status.state = DOWNLOAD_STATE_COMPLETED;
-                    d->status.progress = 100.0;
-                    ludo_mutex_unlock(&g_mgr.list_mutex);
-                    upd.status.id = d->status.id;
-                    upd.status.state = DOWNLOAD_STATE_COMPLETED;
-                    upd.status.progress = 100.0;
-                    upd.status.downloaded_bytes = d->status.downloaded_bytes;
-                    upd.status.total_bytes = d->status.total_bytes;
-                    strncpy(upd.status.filename, d->status.filename, sizeof(upd.status.filename) - 1);
-                    gui_dispatch_update(&upd);
-                    
-                    curl_easy_cleanup(curl); /* Cleanup on early exit */
-                    return;
-                }
+            int have_existing = (dm_stat_utf8(path, &st) == 0 && st.st_size > 0);
+            int ours = (have_existing && (int64_t)st.st_size == d->resume_bytes &&
+                        d->resume_bytes > 0);
+
+            if (ours && hctx.content_length > 0 &&
+                (int64_t)st.st_size == hctx.content_length) {
+                ProgressUpdate upd = {0};
+                ludo_mutex_lock(&g_mgr.list_mutex);
+                d->status.downloaded_bytes = (int64_t)st.st_size;
+                d->status.total_bytes = (int64_t)st.st_size;
+                d->status.state = DOWNLOAD_STATE_COMPLETED;
+                d->status.progress = 100.0;
+                ludo_mutex_unlock(&g_mgr.list_mutex);
+                upd.status.id = d->status.id;
+                upd.status.state = DOWNLOAD_STATE_COMPLETED;
+                upd.status.progress = 100.0;
+                upd.status.downloaded_bytes = d->status.downloaded_bytes;
+                upd.status.total_bytes = d->status.total_bytes;
+                strncpy(upd.status.filename, d->status.filename, sizeof(upd.status.filename) - 1);
+                gui_dispatch_update(&upd);
+
+                curl_easy_cleanup(curl); /* Cleanup on early exit */
+                return;
+            }
+            if (ours) {
+                /* A partial file this download wrote earlier: continue it. */
                 resume_from = (curl_off_t)st.st_size;
             }
+            /* When a non-matching file occupies the name, the exclusive-open
+               below claims a free "name (n)" instead, leaving it untouched. */
         }
 
         ensure_directory(path);
-        fp = fopen_utf8(path, resume_from > 0 ? "ab" : "wb");
+        if (resume_from > 0) {
+            /* Provenance already established above: only our own partial file
+               is ever opened for append. */
+            fp = fopen_utf8(path, "ab");
+        } else {
+            /* Claim the name atomically so two workers starting together cannot
+               both decide the same free name is available. */
+            ludo_mutex_lock(&g_mgr.list_mutex);
+            fp = open_with_available_name(d->output_dir, sep,
+                                          d->status.filename,
+                                          sizeof(d->status.filename),
+                                          path, sizeof(path));
+            ludo_mutex_unlock(&g_mgr.list_mutex);
+            if (fp)
+                dm_log("[perform_download] id=%d writing to %s",
+                       d->status.id, path);
+        }
         if (!fp) {
             ProgressUpdate upd = {0};
             upd.status.id = d->status.id;
@@ -808,6 +929,7 @@ static void perform_download(Download *d) {
         ctx.header_ctx = &hctx_local;
         ctx.path = path;
         ctx.resume_checked = 0;
+        ctx.attempt_bytes = 0;
 
         ludo_mutex_lock(&g_mgr.list_mutex);
         d->curl_handle = (void *)curl;
@@ -886,11 +1008,13 @@ static void perform_download(Download *d) {
 
         if (res == CURLE_OK && http_code < 400) {
             transfer_success = 1;
+            /* Remember the name the GET response asked for.  The file is
+               still sitting at `path`; the rename happens below, once the
+               transfer has finished and the file handle is closed. */
             if (hctx_local.has_filename) {
-                ludo_mutex_lock(&g_mgr.list_mutex);
-                strncpy(d->status.filename, hctx_local.filename, sizeof(d->status.filename) - 1);
-                d->status.filename[sizeof(d->status.filename) - 1] = '\0';
-                ludo_mutex_unlock(&g_mgr.list_mutex);
+                strncpy(final_filename_from_header, hctx_local.filename,
+                        sizeof(final_filename_from_header) - 1);
+                final_filename_from_header[sizeof(final_filename_from_header) - 1] = '\0';
             }
             break;
         }
@@ -913,6 +1037,34 @@ static void perform_download(Download *d) {
 #else
         struct stat st;
 #endif
+        /* The GET response may have supplied a different name than the one the
+           file was opened with.  Only adopt it once the file on disk actually
+           carries that name, so the recorded filename never points at a path
+           that does not exist.  Renaming a finished download is refused if a
+           file already occupies the destination. */
+        if (final_filename_from_header[0] != '\0' &&
+            strcmp(final_filename_from_header, d->status.filename) != 0) {
+            char new_path[2048];
+            int target_exists;
+
+            snprintf(new_path, sizeof(new_path), "%s%s%s",
+                     d->output_dir, sep, final_filename_from_header);
+            target_exists = (dm_stat_utf8(new_path, &st) == 0);
+            if (!target_exists && dm_rename_utf8(path, new_path) == 0) {
+                ludo_mutex_lock(&g_mgr.list_mutex);
+                strncpy(d->status.filename, final_filename_from_header,
+                        sizeof(d->status.filename) - 1);
+                d->status.filename[sizeof(d->status.filename) - 1] = '\0';
+                ludo_mutex_unlock(&g_mgr.list_mutex);
+                dm_log("[perform_download] id=%d saved as %s (Content-Disposition)",
+                       d->status.id, final_filename_from_header);
+            } else {
+                dm_log("[perform_download] id=%d keeping filename %s "
+                       "(cannot rename to %s)",
+                       d->status.id, d->status.filename, final_filename_from_header);
+            }
+        }
+
         snprintf(final_path, sizeof(final_path), "%s%s%s", d->output_dir, sep, d->status.filename);
         if (dm_stat_utf8(final_path, &st) == 0) {
             ludo_mutex_lock(&g_mgr.list_mutex);
@@ -935,8 +1087,7 @@ static void perform_download(Download *d) {
     {
         int is_deleted = d->marked_for_removal;
         int final_id = d->status.id;
-        DownloadState final_state = d->status.state;
-        time_t start_ts = d->status.start_time;
+        DownloadState final_state = d->status.state;        time_t start_ts = d->status.start_time;
         time_t finish_ts = d->status.end_time;
         double final_progress = d->status.progress;
         int64_t final_downloaded_bytes = d->status.downloaded_bytes;
@@ -945,28 +1096,20 @@ static void perform_download(Download *d) {
         char final_filename[sizeof(d->status.filename)];
         ProgressUpdate upd = {0};
 
-        if (is_deleted) {
-            Download **prev = &g_mgr.list;
-            while (*prev) {
-                if (*prev == d) {
-                    *prev = d->next;
-                    break;
-                }
-                prev = &(*prev)->next;
-            }
-        }
+        /* Unlinking and freeing are both left to collect_removed_download(),
+           which runs after this worker releases its reference.  Doing either
+           here would race the worker's own access to the node. */
 
         strncpy(final_filename, d->status.filename, sizeof(final_filename) - 1);
         final_filename[sizeof(final_filename) - 1] = '\0';
         ludo_mutex_unlock(&g_mgr.list_mutex);
 
         if (is_deleted) {
-            free(d);
-
-            /* Drive GUI row deletion via the progress callback so the GUI
-             * never has to race against the worker when deciding whether
-             * the row is still live.  All fields were captured above while
-             * the mutex was held, so this is safe after free(d). */
+            /* Do NOT unlink or free here.  The worker that called us still owns
+               a reference on this node and must be able to release it after we
+               return; reclaiming it here is what makes worker_thread's
+               worker_refs decrement a use-after-free.  collect_removed_download()
+               does the unlink/free once the last reference drops. */
             upd.status.id               = final_id;
             upd.status.state            = DOWNLOAD_STATE_FAILED; /* cancelled = failed */
             upd.status.progress         = final_progress;
@@ -1027,37 +1170,40 @@ static void sanitize_field(const char *src, char *dst, size_t dst_sz) {
     dst[pos] = '\0';
 }
 
-/* Format one record as a TAB-separated line (no trailing newline). */
+/* Format one record as a TAB-separated line (no trailing newline).
+   Field order (v2):
+     id url output_dir filename state progress speed_bps total_bytes
+     downloaded_bytes start_time end_time page_url extra_headers post_data
+     cookie_file
+   `url` is the URL actually fetched (the plugin-resolved media URL); `page_url`
+   is what the user entered, kept so the resolver can re-run after a restart.
+   Parsers accept the older 11/12-field layout produced by previous builds. */
+static const int DB_FIELD_COUNT = 15;
+
 static void db_format_record(char *buf, size_t bufsz, const Download *d) {
     char s_url[4096];
     char s_output_dir[1024];
     char s_filename[512];
-    char s_original_url[4096];
-    int has_distinct_original;
-    /* Prefer the preserved user-supplied original URL for the primary
-       DB URL field so redirects do not overwrite what the user entered. */
-    const char *url_to_save = (d->original_url[0] != '\0') ? d->original_url : d->url;
+    char s_page_url[4096];
+    char s_headers[4096];
+    char s_post[4096];
+    char s_cookie[512];
 
-    sanitize_field(url_to_save, s_url, sizeof(s_url));
+    sanitize_field(d->url[0] ? d->url : d->original_url, s_url, sizeof(s_url));
     sanitize_field(d->output_dir, s_output_dir, sizeof(s_output_dir));
     sanitize_field(d->status.filename, s_filename, sizeof(s_filename));
-    sanitize_field(d->original_url, s_original_url, sizeof(s_original_url));
-    has_distinct_original = (s_original_url[0] != '\0' && strcmp(s_original_url, s_url) != 0);
+    sanitize_field(d->original_url, s_page_url, sizeof(s_page_url));
+    sanitize_field(d->extra_headers, s_headers, sizeof(s_headers));
+    sanitize_field(d->post_data, s_post, sizeof(s_post));
+    sanitize_field(d->cookie_file, s_cookie, sizeof(s_cookie));
 
-    if (has_distinct_original) {
-        snprintf(buf, bufsz, "%d\t%s\t%s\t%s\t%d\t%.2f\t%.2f\t%lld\t%lld\t%lld\t%lld\t%s",
-                 d->status.id, s_url, s_output_dir, s_filename,
-                 (int)d->status.state, d->status.progress, d->status.speed_bps,
-                 (long long)d->status.total_bytes, (long long)d->status.downloaded_bytes,
-                 (long long)d->status.start_time, (long long)d->status.end_time,
-                 s_original_url);
-    } else {
-        snprintf(buf, bufsz, "%d\t%s\t%s\t%s\t%d\t%.2f\t%.2f\t%lld\t%lld\t%lld\t%lld",
-                 d->status.id, s_url, s_output_dir, s_filename,
-                 (int)d->status.state, d->status.progress, d->status.speed_bps,
-                 (long long)d->status.total_bytes, (long long)d->status.downloaded_bytes,
-                 (long long)d->status.start_time, (long long)d->status.end_time);
-    }
+    snprintf(buf, bufsz,
+             "%d\t%s\t%s\t%s\t%d\t%.2f\t%.2f\t%lld\t%lld\t%lld\t%lld\t%s\t%s\t%s\t%s",
+             d->status.id, s_url, s_output_dir, s_filename,
+             (int)d->status.state, d->status.progress, d->status.speed_bps,
+             (long long)d->status.total_bytes, (long long)d->status.downloaded_bytes,
+             (long long)d->status.start_time, (long long)d->status.end_time,
+             s_page_url, s_headers, s_post, s_cookie);
 }
 
 static void db_save_and_archive(void) {
@@ -1077,18 +1223,66 @@ static void db_save_and_archive(void) {
     f_gz = gzopen(ARCHIVE_PATH ".tmp", "wb");
 
     ludo_mutex_lock(&g_mgr.list_mutex);
-    for (Download *d = g_mgr.list; d; d = d->next) {
-        /* Determine if the task is finished */
-        int is_finished = (d->status.state == DOWNLOAD_STATE_COMPLETED);
+    {
+        /* The archive is written oldest-first because db_load_archive() keeps
+           the newest records by skipping leading lines, and it caps how many
+           entries are restored.  List position cannot express that order (the
+           list is newest-first but loaded rows are appended), so completed
+           items are sorted by their end time instead. */
+        int finished_count = 0;
+        for (Download *d = g_mgr.list; d; d = d->next)
+            if (d->status.state == DOWNLOAD_STATE_COMPLETED) finished_count++;
 
-        /* TASK 1: Update size from disk for active/paused items before saving */
-        if (!is_finished) sync_download_size_from_disk(d);
+        if (finished_count > 0 && f_gz) {
+            Download **finished = (Download **)calloc((size_t)finished_count,
+                                                      sizeof(*finished));
+            if (finished) {
+                int n = 0;
+                for (Download *d = g_mgr.list; d && n < finished_count; d = d->next)
+                    if (d->status.state == DOWNLOAD_STATE_COMPLETED)
+                        finished[n++] = d;
+                /* Insertion sort: oldest completion first.  Stable for equal
+                   timestamps, and history lengths here are small. */
+                for (int i = 1; i < n; i++) {
+                    Download *key = finished[i];
+                    int j = i - 1;
+                    while (j >= 0 && finished[j]->status.end_time > key->status.end_time) {
+                        finished[j + 1] = finished[j];
+                        j--;
+                    }
+                    finished[j + 1] = key;
+                }
+                /* Only the newest ARCHIVE_MAX_RECORDS can ever be restored, so
+                   older entries are not rewritten. */
+                int first = (n > ARCHIVE_MAX_RECORDS) ? (n - ARCHIVE_MAX_RECORDS) : 0;
+                for (int i = first; i < n; i++) {
+                    db_format_record(record, sizeof(record), finished[i]);
+                    gzprintf(f_gz, "%s\n", record);
+                }
+                free(finished);
+            } else {
+                dm_log("[save] archive ordering allocation failed, using list order");
+                for (Download *d = g_mgr.list; d; d = d->next) {
+                    if (d->status.state != DOWNLOAD_STATE_COMPLETED) continue;
+                    db_format_record(record, sizeof(record), d);
+                    gzprintf(f_gz, "%s\n", record);
+                }
+            }
+        }
 
-        db_format_record(record, sizeof(record), d);
-        if (is_finished && f_gz)
-            gzprintf(f_gz, "%s\n", record);
-        else
+        for (Download *d = g_mgr.list; d; d = d->next) {
+            /* Determine if the task is finished */
+            int is_finished = (d->status.state == DOWNLOAD_STATE_COMPLETED);
+
+            /* TASK 1: Update size from disk for active/paused items before saving */
+            if (!is_finished) sync_download_size_from_disk(d);
+
+            /* Completed items were already written to the archive above. */
+            if (is_finished && f_gz) continue;
+
+            db_format_record(record, sizeof(record), d);
             fprintf(f_db, "%s\n", record);
+        }
     }
     ludo_mutex_unlock(&g_mgr.list_mutex);
 
@@ -1178,8 +1372,8 @@ static void db_load_file(FILE *f, long skip_lines) {
         if (!d) break;
 
         char *p = line;
-        char *fields[12];
-        for (int i = 0; i < 12; i++) {
+        char *fields[DB_FIELD_COUNT];
+        for (int i = 0; i < DB_FIELD_COUNT; i++) {
             fields[i] = p;
             if (p) {
                 p = strchr(p, '\t');
@@ -1195,16 +1389,19 @@ static void db_load_file(FILE *f, long skip_lines) {
         }
 
         d->status.id = g_mgr.next_id++; // assign fresh sequential ID
-        /* When a legacy row carries both the redirected runtime URL and the
-           original URL, restore the original as the canonical URL in memory
-           so the next save rewrites the DB with the user-entered value. */
+        /* field[1] is the URL that was actually fetched.  field[11] holds the
+           user-entered page URL in the v2 layout, but in the legacy 12-field
+           layout it held a duplicate of the URL, so it is only adopted as the
+           page URL when it differs from the fetched URL. */
         {
-            const char *canonical_url = (fields[11] && fields[11][0] != '\0')
-                                          ? fields[11]
-                                          : fields[1];
-            strncpy(d->url, canonical_url, sizeof(d->url)-1);
+            const char *fetched_url = fields[1];
+            const char *page_url = fields[11];
+            strncpy(d->url, fetched_url, sizeof(d->url)-1);
             d->url[sizeof(d->url)-1] = '\0';
-            strncpy(d->original_url, canonical_url, sizeof(d->original_url)-1);
+            if (page_url && page_url[0] != '\0' && strcmp(page_url, fetched_url) != 0)
+                strncpy(d->original_url, page_url, sizeof(d->original_url)-1);
+            else
+                strncpy(d->original_url, fetched_url, sizeof(d->original_url)-1);
             d->original_url[sizeof(d->original_url)-1] = '\0';
         }
         strncpy(d->output_dir, fields[2], sizeof(d->output_dir)-1);
@@ -1218,6 +1415,20 @@ static void db_load_file(FILE *f, long skip_lines) {
         d->status.downloaded_bytes = atoll(fields[8]);
         d->status.start_time = (time_t)atoll(fields[9]);
         d->status.end_time = (time_t)atoll(fields[10]);
+        /* Request metadata is only present in the v2 layout.  Restoring it
+           lets a queued item resume with the headers/cookies it needs. */
+        if (fields[12]) {
+            strncpy(d->extra_headers, fields[12], sizeof(d->extra_headers)-1);
+            d->extra_headers[sizeof(d->extra_headers)-1] = '\0';
+        }
+        if (fields[13]) {
+            strncpy(d->post_data, fields[13], sizeof(d->post_data)-1);
+            d->post_data[sizeof(d->post_data)-1] = '\0';
+        }
+        if (fields[14]) {
+            strncpy(d->cookie_file, fields[14], sizeof(d->cookie_file)-1);
+            d->cookie_file[sizeof(d->cookie_file)-1] = '\0';
+        }
 
         /* SAFETY: Reset active states so they can be resumed. */
         if (d->status.state == DOWNLOAD_STATE_RUNNING || 
@@ -1251,6 +1462,14 @@ static void db_load_file(FILE *f, long skip_lines) {
                 }
             }
         }
+
+        /* Resume provenance: the stored byte count is what this download is
+           known to have written.  perform_download() only resumes from a file
+           whose current size matches it, so an unrelated file that happens to
+           share the name is never appended to or accepted as complete.  This
+           is captured before the on-disk sync below, so a replaced or
+           truncated file cannot be adopted just by matching the new size. */
+        d->resume_bytes = d->status.downloaded_bytes;
 
         if (d->status.id >= g_mgr.next_id) g_mgr.next_id = d->status.id + 1;
 
@@ -1304,13 +1523,13 @@ static void db_load_archive(void) {
 /* A download removed while still queued is released here: perform_download()
    returns early on the stop flag and never reaches its own free path, so
    without this the node would leak and its GUI row would never be deleted. */
-static void collect_removed_download(int id) {
+static int collect_removed_download(int id) {
     Download *victim = NULL;
     ProgressUpdate upd;
 
     ludo_mutex_lock(&g_mgr.list_mutex);
     for (Download *it = g_mgr.list; it; it = it->next) {
-        if (it->status.id == id && it->marked_for_removal) {
+        if (it->status.id == id && it->marked_for_removal && it->worker_refs == 0) {
             victim = it;
             break;
         }
@@ -1329,7 +1548,9 @@ static void collect_removed_download(int id) {
     if (victim) {
         free(victim);
         gui_dispatch_update(&upd);
+        return 1;
     }
+    return 0;
 }
 
 static void *worker_thread(void *arg) {
@@ -1350,7 +1571,23 @@ static void *worker_thread(void *arg) {
             collect_removed_download(task.download_id);
             continue;
         }
+
+        /* Mark the item as owned by a worker for the duration of the
+           transfer.  Removal consults this flag instead of the displayed
+           state, because a paused item is still inside perform_download and
+           must not be freed underneath it. */
+        ludo_mutex_lock(&g_mgr.list_mutex);
+        d->worker_refs++;
+        ludo_mutex_unlock(&g_mgr.list_mutex);
+
         perform_download(d);
+
+        /* perform_download() no longer frees the node; it leaves reclamation to
+           this function so the reference count can be dropped safely first. */
+        ludo_mutex_lock(&g_mgr.list_mutex);
+        d->worker_refs--;
+        ludo_mutex_unlock(&g_mgr.list_mutex);
+
         collect_removed_download(task.download_id);
     }
     return NULL;
@@ -1797,10 +2034,12 @@ bool download_manager_remove(int id) {
         if ((*prev)->status.id == id) {
             Download *target = *prev;
             
-            /* If a worker thread is touching this, defer the free() */
-                if (target->status.state == DOWNLOAD_STATE_RUNNING || 
-                target->status.state == DOWNLOAD_STATE_QUEUED) {
-                
+            /* If a worker thread is inside perform_download() for this item,
+               defer the free().  The state is deliberately not used as the
+               ownership test: a paused item still has a live worker holding
+               its pointer, so freeing it here would be a use-after-free. */
+            if (target->worker_refs > 0) {
+
                 target->status.state = DOWNLOAD_STATE_PAUSED; /* Forces curl to abort */
                 target->status.speed_bps = 0.0;
                 target->stop_requested = 1;

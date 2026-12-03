@@ -134,8 +134,22 @@ static void strbuf_free(StrBuf *b) {
 static size_t curl_write_body(char *ptr, size_t size, size_t nmemb, void *ud) {
     StrBuf *buf = (StrBuf *)ud;
     size_t total = size * nmemb;
-    strbuf_append(buf, ptr, total);
-    return total; /* always claim we consumed all — prevents curl abort */
+
+    /* Claiming bytes we did not store would hand the caller a truncated body
+       with an HTTP 200 status.  Returning a short count makes curl abort the
+       transfer so the size limit surfaces as a real error. */
+    if (!strbuf_append(buf, ptr, total)) return 0;
+    return total;
+}
+
+/* Build the error message for a transfer that failed, preferring the body
+   size limit when the buffer overflowed. */
+static void http_body_error_text(const StrBuf *body, CURLcode res, char *out, size_t out_sz) {
+    if (body && body->overflow)
+        snprintf(out, out_sz, "response body exceeds the %d MB in-memory limit",
+                 (int)(HTTP_MAX_BODY / (1024 * 1024)));
+    else
+        snprintf(out, out_sz, "%s", curl_easy_strerror(res));
 }
 
 static size_t curl_write_file(char *ptr, size_t size, size_t nmemb, void *ud) {
@@ -539,9 +553,15 @@ static int http_request(lua_State *L, int method) {
     curl_easy_cleanup(curl);
 
     if (res != CURLE_OK) {
+        int overflowed = body_buf.overflow;
         if (file_fp) fclose(file_fp);
         strbuf_free(&body_buf);
         strbuf_free(&headers_buf);
+        if (overflowed) {
+            return luaL_error(L, "http request failed: response body exceeds "
+                                 "the %d MB in-memory limit",
+                              (int)(HTTP_MAX_BODY / (1024 * 1024)));
+        }
         return luaL_error(L, "http request failed: %s",
                           curl_easy_strerror(res));
     }
@@ -798,6 +818,7 @@ typedef struct {
     long   timeout;
     int    callback_ref;
     lua_State *main_L;
+    unsigned main_generation;   /* state lifetime token, see track_ensure */
     int    header_count;
     char   header_keys[16][256];
     char  *header_vals[16];
@@ -811,13 +832,16 @@ typedef struct {
     size_t      body_len;
     long        status;
     char       *header_data;
+    char        error[256];   /* non-empty when the transfer failed */
     int         callback_ref;
     lua_State   *main_L;
+    unsigned    main_generation;
 } AsyncHttpResult;
 
 #define MAX_TRACKED_STATES 16
 static struct {
     lua_State *L;
+    unsigned   generation;  /* bumped on every cancel; stale results are dropped */
     int pending;
     int cancelled;
 } g_async_track[MAX_TRACKED_STATES];
@@ -830,6 +854,32 @@ static int track_find(lua_State *L) {
     return -1;
 }
 
+/* Register a state that is about to queue work and return its generation.
+   Task and result records carry this token so a callback created before a
+   cancel can never be delivered to a state object that has since been closed
+   (a closed state may be replaced by a new lua_State at the same address).
+   Generations come from a monotonically increasing counter, so a freed slot
+   never hands its old value to a different state lifetime.  Returns 0 when no
+   slot is free; callers must treat that as a failure (fail closed). */
+static unsigned g_generation_counter;
+
+static unsigned track_ensure(lua_State *L) {
+    int i;
+    for (i = 0; i < MAX_TRACKED_STATES; i++) {
+        if (g_async_track[i].L == L) return g_async_track[i].generation;
+    }
+    for (i = 0; i < MAX_TRACKED_STATES; i++) {
+        if (g_async_track[i].L == NULL) {
+            g_async_track[i].L = L;
+            g_async_track[i].generation = ++g_generation_counter;
+            g_async_track[i].pending = 0;
+            g_async_track[i].cancelled = 0;
+            return g_async_track[i].generation;
+        }
+    }
+    return 0;
+}
+
 static void track_inc(lua_State *L) {
     int i;
     for (i = 0; i < MAX_TRACKED_STATES; i++) {
@@ -838,6 +888,7 @@ static void track_inc(lua_State *L) {
     for (i = 0; i < MAX_TRACKED_STATES; i++) {
         if (g_async_track[i].L == NULL) {
             g_async_track[i].L = L;
+            if (g_async_track[i].generation == 0) g_async_track[i].generation = 1;
             g_async_track[i].pending = 1;
             g_async_track[i].cancelled = 0;
             return;
@@ -960,6 +1011,13 @@ void async_http_cancel_all_for_L(lua_State *L) {
     int trk = track_find(L);
     if (trk >= 0) g_async_track[trk].cancelled = 1;
 
+    /* Bump the generation so callbacks captured under the old one are
+       discarded, not delivered into a Lua state that is about to close. */
+    if (trk >= 0) {
+        g_async_track[trk].generation = ++g_generation_counter;
+        g_async_track[trk].cancelled = 1;
+    }
+
     for (i = 0; i < 600; i++) {   /* 600 x 10ms = 6 seconds */
         if (track_get(L) == 0) break;
         uiMainStep(0);
@@ -972,15 +1030,16 @@ void async_http_cancel_all_for_L(lua_State *L) {
 static void async_http_on_main(void *data) {
     AsyncHttpResult *r = (AsyncHttpResult *)data;
     lua_State *L = r->main_L;
-
-    /* If the Lua state has been cancelled or removed from tracking (e.g.
-       async_http_cancel_all_for_L ran and the script is shutting down),
-       silently discard the result without touching the Lua state at all.
-       In the removed case L may already be freed, so we must not dereference it. */
     int trk = track_find(L);
-    if (trk < 0) {
-        /* Not tracked at all – L has been removed via track_remove().
-           The Lua state may already be freed; do NOT access L. */
+
+    /* Discard results whose state has been cancelled or has since been
+       recycled.  A recycled state can reuse the same lua_State address, so
+       the address alone does not prove the state is still ours; the
+       generation token does.  When tracking has been cleared the state may
+       already be freed, so it must not be dereferenced. */
+    if (trk < 0 || r->main_generation != g_async_track[trk].generation) {
+        gui_log(LOG_WARNING,
+                "[async_http] result discarded: Lua state already closed");
         free(r->body);
         free(r->header_data);
         free(r);
@@ -1011,6 +1070,13 @@ static void async_http_on_main(void *data) {
     lua_pushlstring(L, r->body ? r->body : "", r->body_len);
     lua_pushinteger(L, r->status);
     push_headers_table(L, r->header_data ? r->header_data : "");
+
+    /* The callback contract stays (body, status, headers); a failed transfer
+       arrives with status 0.  Record why, including the body size limit, so a
+       truncated response is never mistaken for a complete one. */
+    if (r->error[0] != '\0') {
+        gui_log(LOG_ERROR, "[async_http] request failed: %s", r->error);
+    }
 
     if (lua_pcall(L, 3, 0, 0) != LUA_OK) {
         const char *err = lua_tostring(L, -1);
@@ -1093,12 +1159,17 @@ static void *async_http_worker(void *arg) {
 
         AsyncHttpResult *result = (AsyncHttpResult *)malloc(sizeof(AsyncHttpResult));
         if (result) {
+            memset(result, 0, sizeof(*result));
             result->body_len    = body_buf.len;
             result->body        = body_buf.data;
             result->status      = (res == CURLE_OK) ? http_status : 0;
             result->header_data = headers_buf.data;
+            if (res != CURLE_OK)
+                http_body_error_text(&body_buf, res,
+                                     result->error, sizeof(result->error));
             result->callback_ref = task.callback_ref;
             result->main_L      = task.main_L;
+            result->main_generation = task.main_generation;
             uiQueueMain(async_http_on_main, result);
         } else {
             strbuf_free(&body_buf);
@@ -1162,6 +1233,14 @@ static int lua_http_get_async(lua_State *L) {
     strncpy(task.url, url, sizeof(task.url) - 1);
     task.callback_ref = cb_ref;
     task.main_L = L;
+    task.main_generation = track_ensure(L);
+    if (task.main_generation == 0) {
+        /* No tracking slot: fail closed rather than queue a callback that can
+           never be validated against the state's lifetime. */
+        luaL_unref(L, LUA_REGISTRYINDEX, cb_ref);
+        return luaL_error(L, "http.get_async: too many Lua states with pending "
+                             "async requests");
+    }
     task.timeout = 30;
 
     if (opts_idx) {
@@ -1236,6 +1315,14 @@ static int lua_http_post_async(lua_State *L) {
     strncpy(task.url, url, sizeof(task.url) - 1);
     task.callback_ref = cb_ref;
     task.main_L = L;
+    task.main_generation = track_ensure(L);
+    if (task.main_generation == 0) {
+        /* No tracking slot: fail closed rather than queue a callback that can
+           never be validated against the state's lifetime. */
+        luaL_unref(L, LUA_REGISTRYINDEX, cb_ref);
+        return luaL_error(L, "http.post_async: too many Lua states with pending "
+                             "async requests");
+    }
     task.timeout = 30;
     task.method = 2;
 
@@ -1391,7 +1478,7 @@ int http_raw_get(const char *url, const char *headers_str, HttpRawResult *result
     result->curl_ok = (res == CURLE_OK) ? 1 : 0;
 
     if (res != CURLE_OK) {
-        snprintf(result->error, sizeof(result->error), "%s", curl_easy_strerror(res));
+        http_body_error_text(&body_buf, res, result->error, sizeof(result->error));
         result->body = body_buf.data;
         result->body_len = body_buf.len;
         free(headers_buf.data);

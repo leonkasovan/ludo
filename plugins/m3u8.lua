@@ -138,7 +138,22 @@ local function parse_media(text, base_url)
             end
 
         elseif line:match("^#EXT%-X%-BYTERANGE:") then
-            byte_range = line:match("^#EXT%-X%-BYTERANGE:(.+)")
+            -- Store the parsed range so the segment fetch can request exactly
+            -- these bytes; keeping the raw string would silently download the
+            -- whole resource once per segment.
+            local range = line:match("^#EXT%-X%-BYTERANGE:([^%s]+)")
+            local len, start = (range or ""):match("^(%d+)@(%d+)$")
+            if len then
+                byte_range = { length = tonumber(len), offset = tonumber(start) }
+            else
+                len = (range or ""):match("^(%d+)$")
+                if len then
+                    -- Offset omitted: continues from the previous segment end.
+                    byte_range = { length = tonumber(len), offset = nil }
+                else
+                    byte_range = nil
+                end
+            end
 
         elseif line:match("^#EXT%-X%-MEDIA%-SEQUENCE:") then
             media_seq = tonumber(line:match(":(%d+)")) or 0
@@ -149,6 +164,16 @@ local function parse_media(text, base_url)
         elseif not line:match("^#") and line:match(".+") then
             local url = resolve_url(base_url, line)
             if url then
+                -- An omitted offset means "the bytes right after the previous
+                -- segment of the same resource".
+                if byte_range and byte_range.offset == nil then
+                    local prev = segments[#segments]
+                    if prev and prev.url == url and prev.byte_range then
+                        byte_range.offset = prev.byte_range.offset + prev.byte_range.length
+                    else
+                        byte_range.offset = 0
+                    end
+                end
                 table.insert(segments, {
                     url = url,
                     byte_range = byte_range,
@@ -247,6 +272,51 @@ local function compute_iv(key_iv, seq)
     end
 end
 
+-- Download one segment, honouring EXT-X-BYTERANGE when the segment carries one.
+-- Returns (data, status, ok) where ok is false when the server ignored or
+-- mis-served the requested range, because appending the wrong bytes would
+-- silently corrupt the output file.
+local function fetch_segment(seg, headers)
+    local opts_headers = headers
+    local br = seg.byte_range
+    local want_start, want_end
+
+    if br then
+        want_start = br.offset or 0
+        want_end = want_start + br.length - 1
+        opts_headers = {}
+        if headers then
+            for k, v in pairs(headers) do opts_headers[k] = v end
+        end
+        opts_headers["Range"] = "bytes=" .. want_start .. "-" .. want_end
+    end
+
+    local data, status, resp_headers = m3u8._http_get(seg.url, opts_headers)
+    if br then
+        -- 206 is the only acceptable answer for a ranged request.
+        if status ~= 206 then
+            return data, status, false
+        end
+        if data and #data ~= br.length then
+            return data, status, false
+        end
+        -- A same-length body from the wrong offset would still pass the two
+        -- checks above, so verify what the server says it actually sent.
+        local content_range
+        if type(resp_headers) == "table" then
+            content_range = resp_headers["Content-Range"] or resp_headers["content-range"]
+        end
+        if content_range then
+            -- Accept "bytes A-B/TOTAL" and "bytes A-B/*".
+            local gs, ge = content_range:match("bytes%s+(%d+)%s*%-%s*(%d+)")
+            if not gs or tonumber(gs) ~= want_start or tonumber(ge) ~= want_end then
+                return data, status, false
+            end
+        end
+    end
+    return data, status, true
+end
+
 -- Download all segments from a media playlist and concatenate to a single file.
 -- Returns (true, output_path) on success or (false, error_msg) on failure.
 function m3u8.download_media(seg_info, output_path, headers)
@@ -283,8 +353,16 @@ function m3u8.download_media(seg_info, output_path, headers)
         local seg = seg_info.segments[i]
         local label = key and "decrypting" or "downloading"
         ludo.logInfo(("  [%d/%d] %s segment..."):format(i, total, label))
-        local data, s = m3u8._http_get(seg.url, headers)
-        if s ~= 200 or not data or #data == 0 then
+        local data, s, range_ok = fetch_segment(seg, headers)
+        if not range_ok then
+            f:close(); os.remove(output_path)
+            if seg.byte_range then
+                return false, ("segment %d/%d: server did not honour byte range " ..
+                               "(HTTP %d)"):format(i, total, s)
+            end
+            return false, ("segment %d/%d failed (HTTP %d)"):format(i, total, s)
+        end
+        if s ~= 200 and s ~= 206 or not data or #data == 0 then
             f:close(); os.remove(output_path)
             return false, ("segment %d/%d failed (HTTP %d)"):format(i, total, s)
         end

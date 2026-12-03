@@ -1474,7 +1474,9 @@ matches, the URL is queued as a direct download. Never blocks the caller.
 - `url` (string) — Page or file URL (`http`/`https`).
 
 **Returns:**
-- `true` — always (the queue copies the URL; failures surface in the log/UI).
+- `true` when the URL was queued, `false` when the queue was full or the app is
+  shutting down (the URL is dropped and the reason is written to the log).
+  The call never blocks the caller.
 
 ```lua
 ludo.addURL("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
@@ -2731,7 +2733,7 @@ return plugin
 | `ludo.logSuccess` | `(msg)` | — |
 | `ludo.logInfo` | `(msg)` | — |
 | `ludo.getOutputDirectory` | `()` | `dir` |
-| `ludo.addURL` | `(url)` | `true` |
+| `ludo.addURL` | `(url)` | `true` when queued, `false` when dropped |
 | `ludo.queueDownload` | `(url [, filename [, headers]])` | `id` |
 | `ludo.downloadStatus` | `(id)` | `status_table` or `nil` |
 | `ludo.listDownloads` | `()` | `array of status tables` |

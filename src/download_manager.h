@@ -57,6 +57,10 @@ struct Download {
     void            *curl_handle;    /* opaque pointer to active CURL handle, if any */
     FILE            *fp;             /* active file handle for writing, if any */
     size_t           bytes_since_last_flush;
+    int              worker_refs;    /* workers currently inside perform_download for this
+                                        item; guards against freeing a live item */
+    int64_t          resume_bytes;   /* bytes we know this download wrote; only a file
+                                        matching this size is resumed */
     atomic_int      stop_requested;  /* not guarded by list_mutex in curl callbacks; atomic for thread-safe reads */
     int              marked_for_removal;
     char             extra_headers[4096]; /* optional "Name: Value\n" pairs appended to GET request */

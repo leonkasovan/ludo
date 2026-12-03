@@ -235,15 +235,26 @@ static int lua_ludo_get_output_dir(lua_State *L) {
 /* Agent / download-status APIs                                        */
 /* ------------------------------------------------------------------ */
 
-/* ludo.addURL(url) -> true
+/* ludo.addURL(url) -> accepted
    Push onto the URL queue consumed by the GUI url worker thread (plugin
    validate/process pipeline with direct-download fallback). Never blocks
-   the caller; the queue copies the string. */
+   the caller; the queue copies the string. Returns false when the queue is
+   full or already shutting down, so the caller knows the URL was dropped.
+   A non-blocking enqueue is required here: a plugin running on the queue's
+   own consumer thread would otherwise wait for space it can never free. */
 static int lua_ludo_add_url(lua_State *L) {
     const char *url = luaL_checkstring(L, 1);
+    URLTask task;
+    int accepted;
+
     if (!url[0]) return luaL_error(L, "addURL: empty url");
-    task_queue_push(&g_url_queue, url);
-    lua_pushboolean(L, 1);
+
+    memset(&task, 0, sizeof(task));
+    strncpy(task.url, url, sizeof(task.url) - 1);
+    accepted = task_queue_try_push_task(&g_url_queue, &task);
+    if (!accepted)
+        gui_log(LOG_ERROR, "addURL: queue full or shutting down, URL dropped");
+    lua_pushboolean(L, accepted);
     return 1;
 }
 

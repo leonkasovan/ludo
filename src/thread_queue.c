@@ -134,6 +134,20 @@ void task_queue_push_task(TaskQueue *q, const URLTask *task) {
     ludo_mutex_unlock(&q->mutex);
 }
 
+int task_queue_try_push_task(TaskQueue *q, const URLTask *task) {
+    int accepted = 0;
+    ludo_mutex_lock(&q->mutex);
+    if (q->count < q->capacity && !q->shutdown) {
+        q->buf[q->tail] = *task;
+        q->tail = (q->tail + 1) % q->capacity;
+        q->count++;
+        ludo_cond_broadcast(&q->not_empty);
+        accepted = 1;
+    }
+    ludo_mutex_unlock(&q->mutex);
+    return accepted;
+}
+
 int task_queue_pop(TaskQueue *q, URLTask *out) {
     ludo_mutex_lock(&q->mutex);
     while (q->count == 0 && !q->shutdown) {

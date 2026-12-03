@@ -1062,7 +1062,7 @@ static void lua_test_on_exec(uiButton *b, void *ud) {
         const char *err = lua_tostring(L, -1);
         gui_log(LOG_ERROR, err ? err : "(nil)");
         append_multiline_text(ctx->output_entry, err ? err : "Lua error", 1);
-        lua_close(L);
+        lua_engine_close_state(L);
         uiFreeText((char*)script);
         return;
     }
@@ -1099,7 +1099,7 @@ static void lua_test_on_exec(uiButton *b, void *ud) {
             uiMultilineEntrySetText(ctx->output_entry, "Execution finished (no output).");
         }
     }
-    lua_close(L);
+    lua_engine_close_state(L);
     uiFreeText((char*)script);
 }
 

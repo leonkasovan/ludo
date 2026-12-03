@@ -143,6 +143,12 @@ lua_State *lua_engine_create_state(void) {
 }
 
 void lua_engine_close_state(lua_State *L) {
+#ifndef BUILD_CONSOLE
+    /* Invalidate any async HTTP callback still bound to this state before the
+       VM disappears; otherwise a late completion could call into freed Lua
+       memory. */
+    async_http_cancel_all_for_L(L);
+#endif
     lua_close(L);
 }
 
