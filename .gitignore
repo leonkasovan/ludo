@@ -13,3 +13,7 @@ package-lock.json
 package.json
 .codegraph
 .commandcode
+
+# Exported browser cookie jars (contain live session tokens)
+*_cookies.txt
+cookie-*.txt
