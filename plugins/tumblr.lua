@@ -1,7 +1,25 @@
 -- tumblr.lua
 --
--- Ludo plugin for downloading videos from Tumblr posts.
--- Ported from yt-dlp's TumblrIE (yt_dlp/extractor/tumblr.py).
+-- Ludo plugin for downloading videos and image sets from Tumblr posts.
+-- Video extraction is ported from yt-dlp's TumblrIE
+-- (yt_dlp/extractor/tumblr.py); image sets come from the post's NPF (Neue Post
+-- Format) JSON, which is the only place the full image list is exposed.
+--
+-- IMAGE POSTS:
+--   A post may carry several images. The NPF JSON keeps them in
+--   <post>.trail[].content[] as type="image" blocks, ordered as the author
+--   arranged them. Top-level <post>.content is usually empty even when the
+--   trail holds images, so both are scanned.
+--
+--   Each image block carries a `media` array of resized variants
+--   (75x75 .. s1280x1920). Tumblr does NOT serve anything above the largest
+--   listed variant -- probing s2048x3072 or the bare filename returns 404 --
+--   so the widest listed variant is genuinely the best available. Variants are
+--   ranked by pixel area rather than by string length because the URL bucket
+--   (s1280x1920, s640x960, ...) is a bounding box, not the real dimensions.
+--
+--   Blog header images (theme.headerImage*) are excluded: they are not part of
+--   the post and grabbing them would download the wrong picture.
 --
 -- Supported URL shapes:
 --   https://<blog>.tumblr.com/post/<id>[/slug]
@@ -30,7 +48,7 @@
 
 local plugin = {
     name    = "Tumblr",
-    version = "20260610",
+    version = "20261205",
     creator = "opencode",
 }
 
@@ -255,6 +273,13 @@ end
 -- ─── page scraping ──────────────────────────────────────────────────────────
 
 -- Collect every plausible media URL from an embed/post page.
+-- Tumblr's own UI animations (the login-wall banner, spinner art, ...) are
+-- served from assets.tumblr.com and appear inside a <video><source> exactly
+-- like a real post video. They are page chrome, never post media.
+local function is_site_asset(u)
+    return u:match("^https?://assets%.tumblr%.com/") ~= nil
+end
+
 local function scrape_media(html)
     local found = {}
 
@@ -262,6 +287,7 @@ local function scrape_media(html)
         if type(u) ~= "string" then return end
         u = html_unescape(unescape_json(u))
         if u == "" or not u:match("^https?://") then return end
+        if is_site_asset(u) then return end
         for _, f in ipairs(found) do
             if f.url == u then return end
         end
@@ -335,6 +361,143 @@ local function clean_title(t)
     t = t:gsub("%s*|%s*Tumblr%s*$", "")
     t = t:gsub("^Post by @[%w%-_]+%s*$", "")
     return trim_tail(t)
+end
+
+-- ─── NPF image extraction ───────────────────────────────────────────────────
+
+-- Normalise a post id to a string for exact comparison.
+--
+-- Tumblr ids are 18-digit snowflakes (~8.4e17), far beyond Lua 5.2's exact
+-- integer range (2^53 ~ 9.0e15). They arrive as JSON strings today, but if a
+-- decoder ever hands back a number, tostring() yields "8.3512515845497e+17" --
+-- lossy and unmatched. Numbers are rejected outright rather than silently
+-- compared, so a future encoding change fails loudly instead of downloading
+-- the wrong post.
+local function id_as_string(v)
+    if type(v) == "string" then return v end
+    return nil
+end
+
+-- Depth-first search for THE post with the requested id.
+--
+-- The page ships one big <script type="application/json"> blob; the post lives
+-- at PeeprRoute.initialTimeline.objects[0] today, but that path is an internal
+-- route key and has changed before, so locate the object by shape instead: it
+-- has a `trail` array and a post id.
+--
+-- The id MUST match. A timeline or recommendation bled into the same blob would
+-- otherwise match by shape alone and we would queue another post's images under
+-- this post's filename. Continuing the search past non-matching candidates
+-- (rather than returning the first shape hit) is what makes that safe.
+local function find_post_object(node, wanted_id, depth)
+    if type(node) ~= "table" or depth > 12 then return nil end
+
+    if type(node.trail) == "table" then
+        local id = id_as_string(node.idString) or id_as_string(node.id)
+        if id and id == wanted_id then return node end
+    end
+
+    for _, v in pairs(node) do
+        if type(v) == "table" then
+            local hit = find_post_object(v, wanted_id, depth + 1)
+            if hit then return hit end
+        end
+    end
+    return nil
+end
+
+-- Pull the hydration JSON out of the page and return the post with this id.
+-- Returns nil when no exact match exists: guessing is worse than skipping,
+-- because a wrong post yields confidently-wrong files.
+local function npf_post_from_page(html, wanted_id)
+    if not wanted_id then return nil end
+    for blob in html:gmatch('<script[^>]-type="application/json"[^>]*>(.-)</script>') do
+        local data = parse_json(blob)
+        if data then
+            local post = find_post_object(data, wanted_id, 0)
+            if post then return post end
+        end
+    end
+    return nil
+end
+
+-- Pick the widest variant from an NPF image block.
+--
+-- Ranked by pixel area, not by the size token in the URL: `s1280x1920` is a
+-- bounding box, so a 854x1280 portrait and a 1280x854 landscape share it.
+-- Cropped thumbnails (`cropped = true`, `_c1` buckets) are skipped outright --
+-- they are square previews, not the picture.
+local function best_image_variant(block)
+    local media = block and block.media
+    if type(media) ~= "table" then return nil end
+
+    local best, best_area = nil, -1
+    for _, v in ipairs(media) do
+        if type(v) == "table" and type(v.url) == "string" and v.url ~= "" then
+            local cropped = v.cropped == true or v.url:match("/s%d+x%d+_c%d+/") ~= nil
+            if not cropped then
+                local w = tonumber(v.width) or 0
+                local h = tonumber(v.height) or 0
+                local area = w * h
+                if area > best_area then
+                    best, best_area = v, area
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- The image extension to save under, derived from the variant's own type/url.
+local function image_extension(variant)
+    if type(variant.type) == "string" then
+        local sub = variant.type:match("^image/(%w+)$")
+        if sub then
+            if sub == "jpeg" then return ".jpg" end
+            return "." .. sub
+        end
+    end
+    local ext = tostring(variant.url or ""):match("%.(%w+)$")
+    if ext then return "." .. ext:lower() end
+    return ".jpg"
+end
+
+-- Collect image blocks from a post, in author order, without duplicates.
+--
+-- Top-level content is checked first, then each trail entry: on reblogged posts
+-- the images belong to an earlier blog and live only in the trail.
+local function images_from_post(post)
+    if type(post) ~= "table" then return {} end
+
+    local out, seen = {}, {}
+
+    local function collect(content)
+        if type(content) ~= "table" then return end
+        for _, block in ipairs(content) do
+            if type(block) == "table" and block.type == "image" then
+                local v = best_image_variant(block)
+                if v and not seen[v.url] then
+                    seen[v.url] = true
+                    out[#out + 1] = {
+                        url = html_unescape(v.url),
+                        ext = image_extension(v),
+                        width = tonumber(v.width) or 0,
+                        height = tonumber(v.height) or 0,
+                    }
+                end
+            end
+        end
+    end
+
+    collect(post.content)
+
+    if type(post.trail) == "table" then
+        for _, entry in ipairs(post.trail) do
+            if type(entry) == "table" then collect(entry.content) end
+        end
+    end
+
+    return out
 end
 
 -- ─── format selection ───────────────────────────────────────────────────────
@@ -414,9 +577,12 @@ function plugin.process(url)
         end
     end
 
-    -- 4. Post page scrape: og:video, ld+json contentUrl, inline JSON.
+    -- 4. Post page scrape: og:video, ld+json contentUrl, inline JSON, and the
+    --    NPF image set.
+    local post_obj = nil
     local page_body, page_status = http_get(page_url, { ["Referer"] = "https://www.tumblr.com/" })
     if page_status == 200 and page_body then
+        post_obj = npf_post_from_page(page_body, post_id)
         for _, m in ipairs(scrape_media(page_body)) do media[#media + 1] = m end
 
         local meta = scrape_meta(page_body)
@@ -451,6 +617,14 @@ function plugin.process(url)
         ludo.logError("Tumblr: post page returned HTTP " .. tostring(page_status))
     end
 
+    -- Image set. Kept separate from the video candidates: a post is usually
+    -- either a video or a photo set, and a mixed post should yield both.
+    local images = images_from_post(post_obj)
+    if #images > 0 then
+        ludo.logInfo(string.format("Tumblr: found %d image(s) in post %s",
+            #images, post_id))
+    end
+
     -- Deduplicate, keeping the first (highest-priority) occurrence.
     local seen, uniq = {}, {}
     for _, m in ipairs(media) do
@@ -458,6 +632,79 @@ function plugin.process(url)
             seen[m.url] = true
             uniq[#uniq + 1] = m
         end
+    end
+
+    -- Filename stem shared by every file from this post.
+    -- "blog-title_ID" keeps a photo set grouped and sorted in the output folder.
+    local fname_title = trim(title)
+    -- Tumblr pages often carry junk og:titles like "Tumblr" or "Post by @user"
+    if fname_title == "" or fname_title:lower() == "tumblr"
+        or fname_title:match("^Post by @") then
+        fname_title = info.slug or ""
+    end
+    if fname_title == "" or #fname_title < 3 then
+        fname_title = (author or blog or "tumblr")
+    end
+    fname_title = fname_title:gsub("^[Tt]umblr%s*[-–:]%s*", "")
+
+    -- Build the stem so truncation can never drop the post id: it is the only
+    -- part that guarantees uniqueness, and safe_name() cuts from the tail.
+    -- Budget the blog + id first, then let the title take whatever is left,
+    -- leaving room for the numeric suffix (-NN) added below.
+    local tail = "-" .. post_id
+    local budget = 96 - #safe_name(blog, 40) - #tail - 4
+    if budget < 8 then budget = 8 end
+    local stem = safe_name(blog, 40) .. "-" .. safe_name(fname_title, budget) .. tail
+
+    -- ── image set ──────────────────────────────────────────────────────────
+    -- A photo post is the normal case for this plugin's image support: queue
+    -- every image, numbered so the author's order survives.
+    if #images > 0 then
+        local outdir = ludo.getOutputDirectory()
+        local pad = #tostring(#images)
+        local queued, failed = 0, 0
+
+        for i, img in ipairs(images) do
+            local fname = string.format("%s-%0" .. pad .. "d%s", stem, i, img.ext)
+            local id, st, output = ludo.newDownload(
+                img.url,
+                outdir,
+                ludo.DOWNLOAD_NOW,
+                fname,
+                { Referer = "https://www.tumblr.com/", Origin = "https://www.tumblr.com" })
+
+            -- The queue id is the authority on whether a row was created:
+            -- download_manager_add() returns a negative id on failure. The
+            -- preflight status is only a HEAD probe result -- 0 means "no probe
+            -- possible" and 403 means a CDN blocked the probe but may still
+            -- serve the GET, so neither is a reliable success signal.
+            if type(id) == "number" and id > 0 then
+                queued = queued + 1
+                local note = ""
+                if st == 403 then
+                    note = " (CDN blocked HEAD probe)"
+                elseif st ~= 200 and st ~= 206 and st ~= 0 then
+                    note = " (preflight HTTP " .. tostring(st) .. ")"
+                end
+                ludo.logInfo(string.format("Tumblr: image %d/%d queued%s → %s",
+                    i, #images, note, tostring(output or fname)))
+            else
+                failed = failed + 1
+                ludo.logError(string.format("Tumblr: image %d/%d not queued (id=%s, preflight=%s)",
+                    i, #images, tostring(id), tostring(st)))
+            end
+        end
+
+        if queued > 0 then
+            ludo.logSuccess(string.format("Tumblr: queued %d/%d image(s) from post %s",
+                queued, #images, post_id))
+        end
+        if failed > 0 and queued == 0 then
+            ludo.logError("Tumblr: every image failed for post " .. post_id)
+        end
+
+        -- Images done. Only continue when the same post also carries a video.
+        if #uniq == 0 then return end
     end
 
     -- Nothing self-hosted? Detect a reblogged external embed and say so.
@@ -479,28 +726,9 @@ function plugin.process(url)
         return
     end
 
-    -- Slug-based filename: "blog-slug-title_ID.mp4" (falls back gracefully).
-    -- Prefer the post title; if the page URL had a slug, use that; otherwise
-    -- author/blog name. The post id is always appended for uniqueness.
-    local slug = info.slug
-    if not slug or slug == "" then
-        -- recover slug from the canonical page URL when the input had none
-        slug = tostring(page_url):match("/post/%d+/([^/?#]+)")
-            or tostring(page_url):match("^https?://www%.tumblr%.com/[%w%-_]+/%d+/([^/?#]+)")
-    end
-    local fname_title = trim(title)
-    -- Tumblr pages often carry junk og:titles like "Tumblr" or "Post by @user"
-    if fname_title == "" or fname_title:lower() == "tumblr"
-        or fname_title:match("^Post by @") then
-        fname_title = slug or ""
-    end
-    if fname_title == "" or #fname_title < 3 then
-        fname_title = (author or blog or "tumblr") .. "-" .. post_id
-    end
-    -- strip common prefixes that make titles noisy, then fold to a filename
-    fname_title = fname_title:gsub("^[Tt]umblr%s*[-–:]%s*", "")
-    local fname = safe_name(blog .. "-" .. fname_title .. "-" .. post_id, 96)
-        .. (best.is_hls and ".m3u8" or ".mp4")
+    -- Video filename shares the stem built above, so a post carrying both a
+    -- video and images stays grouped: "blog-title_ID.mp4" next to "-01.jpg".
+    local fname = stem .. (best.is_hls and ".m3u8" or ".mp4")
 
     ludo.logInfo(string.format("Tumblr: selected %s%s%s",
         tostring(best.kind),
