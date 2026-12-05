@@ -8,6 +8,7 @@
 #include "../third_party/lua-5.2.4/src/lualib.h"
 #include "download_manager.h"
 #include "config.h"
+#include "browser_ext.h"
 #include "thread_queue.h"
 #include "ui.h"
 #include "version.h"
@@ -1868,6 +1869,71 @@ static void on_tools_clicked(uiMenuItem *sender, uiWindow *w, void *data) {
 #endif
 }
 
+static void on_register_browser_ext_clicked(uiMenuItem *sender, uiWindow *w, void *data) {
+    (void)sender; (void)w; (void)data;
+
+    char summary[4096];
+    int detected = browser_ext_detected_count();
+
+    /* Detection comes first: never touch the registry for a browser that is
+     * not installed, and tell the user when there is nothing to register. */
+    if (detected == 0) {
+        gui_log(LOG_WARNING, "No supported browser detected — nothing to register.");
+        uiMsgBox(g_gui.window,
+                 "Register Browser Extensions",
+                 "No supported browser was found on this machine.\n\n"
+                 "Supported browsers:\n"
+                 "  Google Chrome\n"
+                 "  Microsoft Edge\n"
+                 "  Brave\n"
+                 "  Vivaldi\n"
+                 "  Opera");
+        return;
+    }
+
+    browser_ext_register(summary, sizeof(summary));
+
+    gui_log(LOG_INFO, "Browser extension registration: %d browser(s) detected.", detected);
+    uiMsgBox(g_gui.window, "Register Browser Extensions", summary);
+}
+
+static void on_unregister_browser_ext_clicked(uiMenuItem *sender, uiWindow *w, void *data) {
+    (void)sender; (void)w; (void)data;
+
+    char summary[4096];
+    int existing = browser_ext_existing_entry_count();
+
+    /* Check the status first: report what is registered, and stop early when
+     * there is nothing to remove instead of asking for a pointless confirm. */
+    browser_ext_status(summary, sizeof(summary));
+
+    if (existing == 0) {
+        gui_log(LOG_WARNING, "No browser extension registration found — nothing to unregister.");
+        uiMsgBox(g_gui.window, "Unregister Browser Extensions", summary);
+        return;
+    }
+
+    gui_log(LOG_INFO, "Found %d browser extension registration(s) to remove.", existing);
+    uiMsgBox(g_gui.window, "Unregister Browser Extensions", summary);
+
+    /* Unregistering is destructive but trivially reversible from this same
+     * menu, so it is logged rather than gated behind a second dialog. */
+    browser_ext_unregister(summary, sizeof(summary));
+    gui_log(LOG_INFO, "Browser extension registrations removed.");
+    uiMsgBox(g_gui.window, "Unregister Browser Extensions", summary);
+}
+
+static void on_browser_ext_status_clicked(uiMenuItem *sender, uiWindow *w, void *data) {
+    (void)sender; (void)w; (void)data;
+
+    char summary[4096];
+    browser_ext_status(summary, sizeof(summary));
+
+    gui_log(LOG_INFO, "Browser extension status: %d browser(s) detected.",
+            browser_ext_detected_count());
+    uiMsgBox(g_gui.window, "Browser Extension Status", summary);
+}
+
 static void on_http_clicked(uiMenuItem *sender, uiWindow *w, void *data) {
     (void)sender; (void)w; (void)data;
 
@@ -2069,7 +2135,14 @@ static void setup_menus(void) {
     uiMenuItemOnClicked(item, on_snippets_clicked, NULL);
     item = uiMenuAppendItem(menu, "Open Tools Folder\tCtrl+Shift+T");
     uiMenuItemOnClicked(item, on_tools_clicked, NULL);
-    
+    uiMenuAppendSeparator(menu);
+    item = uiMenuAppendItem(menu, "Browser Extension Status");
+    uiMenuItemOnClicked(item, on_browser_ext_status_clicked, NULL);
+    item = uiMenuAppendItem(menu, "Register Browser Extensions");
+    uiMenuItemOnClicked(item, on_register_browser_ext_clicked, NULL);
+    item = uiMenuAppendItem(menu, "Unregister Browser Extensions");
+    uiMenuItemOnClicked(item, on_unregister_browser_ext_clicked, NULL);
+    uiMenuAppendSeparator(menu);
     /* Assuming on_http_clicked and on_lua_clicked were already updated to menu signatures */
     item = uiMenuAppendItem(menu, "HTTP Tester\tCtrl+H");
     uiMenuItemOnClicked(item, on_http_clicked, NULL);

@@ -26,7 +26,7 @@
 // Initialize the IPC library (platform-specific setup)
 int ipc_init(void);
 
-// Connect to the main FDM app's server
+// Connect to the Ludo GUI's IPC server
 // Returns IPC handle on success, IPC_INVALID_HANDLE on failure
 ipc_handle_t ipc_connect(const char* server_name);
 

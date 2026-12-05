@@ -427,6 +427,7 @@ set(LUDO_SOURCES
     src/aes128.c
     src/download_manager.c
     src/thread_queue.c
+    src/browser_ext.c
     src/ipc/ipc_abstraction.c
     src/ipc/ludo_native_messaging.c
     third_party/cJSON/cJSON.c
@@ -491,6 +492,7 @@ if(WIN32)
         user32 kernel32 gdi32 comctl32 uxtheme msimg32 winmm
         comdlg32 d2d1 dwrite ole32 oleaut32 oleacc usp10
         gdiplus ws2_32 wldap32 crypt32 normaliz secur32 bcrypt iphlpapi
+        advapi32 shell32
     )
     if(MINGW)
         set_property(TARGET ludo PROPERTY LINKER_LANGUAGE CXX)
@@ -515,6 +517,7 @@ endif()
 
 install(TARGETS ludo DESTINATION .)
 install(DIRECTORY res/ DESTINATION res)
+install(DIRECTORY browser_ext/ DESTINATION browser_ext)
 install(DIRECTORY tools/ DESTINATION tools)
 if(WIN32)
     # WebView2 loader next to the exe (required by windows/webview.cpp)
@@ -526,7 +529,10 @@ endif()
 install(FILES config.ini DESTINATION .)
 install(FILES ludo_scripting.htm DESTINATION .)
 install(FILES ludo_scripting.md DESTINATION .)
-install(DIRECTORY plugins/ DESTINATION plugins)
+install(DIRECTORY plugins/ DESTINATION plugins
+    PATTERN "open.spotify.com.har" EXCLUDE
+    PATTERN "spotify_cookie.txt" EXCLUDE
+)
 install(DIRECTORY snippets/ DESTINATION snippets)
 install(DIRECTORY lualib/ DESTINATION lualib)
 
@@ -616,6 +622,27 @@ if(WIN32)
 endif()
 
 install(TARGETS wenativehost DESTINATION .)
+
+# ------------------------------------------------------------
+# Browser extension (packaged asset, nothing to compile)
+# ------------------------------------------------------------
+# The extension is plain JS/HTML/PNG, so this target does not build a binary:
+# it stages browser_ext/ into the build tree and verifies that the manifest
+# parses, that every file it references exists, and that the pinned extension id
+# still matches the one baked into src/browser_ext.c. That is the set of
+# mistakes Chrome reports only as "Failed to load extension".
+set(BROWSER_EXT_SRC    ${CMAKE_SOURCE_DIR}/browser_ext)
+set(BROWSER_EXT_STAGE  ${CMAKE_BINARY_DIR}/browser_ext)
+set(BROWSER_EXT_SCRIPT ${CMAKE_SOURCE_DIR}/cmake/verify_browser_ext.cmake)
+
+add_custom_target(browser_ext
+    COMMAND ${CMAKE_COMMAND}
+            -DBROWSER_EXT_SRC=${BROWSER_EXT_SRC}
+            -DBROWSER_EXT_STAGE=${BROWSER_EXT_STAGE}
+            -P ${BROWSER_EXT_SCRIPT}
+    COMMENT "Staging and verifying the Ludo browser extension"
+    VERBATIM
+)
 
 # ------------------------------------------------------------
 # Packaging (CPack)

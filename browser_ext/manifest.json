@@ -1,0 +1,53 @@
+{
+  "manifest_version": 3,
+  "name": "Ludo Download Manager",
+  "short_name": "Ludo",
+  "version": "1.0.0",
+  "description": "Send downloads to Ludo - Lua powered and streamlined download manager",
+  "author": "leonkasovan@gmail.com",
+  "homepage_url": "https://github.com/leonkasovan/ludo",
+  "minimum_chrome_version": "88",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyM8WAc1doWfp5GDP7tvJdcVeBOfx04cEmgA6ipU0CzP7ju2m+RwO8b21jTPMyySoX3UmibhEK5/w/iRBKjLmoHB05xt+5HDHI6aJgV3CIMcRDylNU+ZPsHwNuV62Q51rEcmKiN9cjjomJbGMdXYO4Z6LierDAtF08R7RRYbBYVTC8/Kc2uT/+uPiWQfLzgQlZsvuRIifszYckQavknIN7aVSz0B4mKyAnLBMGz36lwz3aqFd++J8oD7yghBLaxHdfC2eovnEvC6ij9qFQije/Wm7XC7rCSBfxj9Y6nN/kPSSjL2hHuA4SuL/JfrmftkQFzIURhA12/iWzb+pdDuY6QIDAQAB",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    },
+    "default_title": "Ludo Download Manager",
+    "default_popup": "src/popup.html"
+  },
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "all_frames": true,
+      "js": ["src/content.js"],
+      "matches": ["*://*/*"],
+      "run_at": "document_start"
+    }
+  ],
+  "permissions": [
+    "nativeMessaging",
+    "contextMenus",
+    "activeTab",
+    "storage",
+    "cookies",
+    "downloads",
+    "notifications"
+  ],
+  "host_permissions": ["<all_urls>"],
+  "options_ui": {
+    "page": "src/options.html",
+    "open_in_tab": true
+  }
+}

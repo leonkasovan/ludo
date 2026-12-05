@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+    body {
+        font: 13px/1.4 "Segoe UI", system-ui, sans-serif;
+        margin: 0;
+        padding: 12px;
+        width: 300px;
+        color: #202124;
+    }
+    h1 {
+        font-size: 14px;
+        font-weight: 600;
+        margin: 0 0 8px;
+    }
+    #status {
+        color: #5f6368;
+        font-size: 12px;
+        margin-bottom: 10px;
+        min-height: 16px;
+    }
+    #status.ok { color: #188038; }
+    #status.err { color: #d93025; }
+    button {
+        width: 100%;
+        padding: 7px 10px;
+        margin-bottom: 6px;
+        border: 1px solid #dadce0;
+        border-radius: 4px;
+        background: #fff;
+        font: inherit;
+        cursor: pointer;
+    }
+    button:hover { background: #f1f3f4; }
+    button.primary {
+        background: #1a73e8;
+        border-color: #1a73e8;
+        color: #fff;
+    }
+    button.primary:hover { background: #1765cc; }
+    a {
+        display: block;
+        text-align: center;
+        color: #1a73e8;
+        font-size: 12px;
+        text-decoration: none;
+        margin-top: 4px;
+    }
+</style>
+</head>
+<body>
+    <h1>Ludo Download Manager</h1>
+    <div id="status">Checking native host...</div>
+    <button id="page" class="primary">Download this page</button>
+    <button id="window">Show Ludo window</button>
+    <a id="options" href="#">Options</a>
+    <script src="popup.js"></script>
+</body>
+</html>

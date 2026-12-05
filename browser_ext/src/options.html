@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Ludo Download Manager — Options</title>
+<style>
+    body {
+        font: 13px/1.5 "Segoe UI", system-ui, sans-serif;
+        max-width: 480px;
+        margin: 24px auto;
+        padding: 0 16px;
+        color: #202124;
+    }
+    h1 { font-size: 18px; margin-bottom: 16px; }
+    label.row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 14px;
+    }
+    .field { margin-bottom: 14px; }
+    .field span {
+        display: block;
+        font-weight: 600;
+        margin-bottom: 4px;
+    }
+    input[type="number"], input[type="text"] {
+        width: 100%;
+        padding: 6px 8px;
+        border: 1px solid #dadce0;
+        border-radius: 4px;
+        font: inherit;
+        box-sizing: border-box;
+    }
+    #saved { color: #188038; font-size: 12px; min-height: 16px; }
+</style>
+</head>
+<body>
+    <h1>Ludo Download Manager</h1>
+
+    <label class="row">
+        <input type="checkbox" id="catchDownloads">
+        <span style="font-weight:400">Capture browser downloads for Ludo</span>
+    </label>
+
+    <div class="field">
+        <span>Minimum file size to capture (bytes)</span>
+        <input type="number" id="minSize" min="0" step="1024">
+    </div>
+
+    <div class="field">
+        <span>Skip extensions (comma separated)</span>
+        <input type="text" id="skipExtensions" placeholder=".pdf, .txt">
+    </div>
+
+    <div id="saved"></div>
+
+    <script src="options.js"></script>
+</body>
+</html>

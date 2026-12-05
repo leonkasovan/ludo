@@ -25,37 +25,12 @@
 #include "ipc_abstraction.h"
 #include "../../third_party/cJSON/cJSON.h"
 
-#define LUDO_NATIVE_SERVER_NAME "fdm_ipc"
+#define LUDO_NATIVE_SERVER_NAME "ludo_ipc"
 #define LUDO_MAIN_WINDOW_TITLE "LUDO - LUa DOwnloader"
-
-static const char *g_default_settings_json =
-    "{"
-    "\"browser\":{"
-    "  \"menu\":{"
-    "    \"dllink\":\"1\","
-    "    \"dlall\":\"1\","
-    "    \"dlselected\":\"1\","
-    "    \"dlpage\":\"1\","
-    "    \"dlvideo\":\"1\","
-    "    \"dlYtChannel\":\"0\""
-    "  },"
-    "  \"monitor\":{"
-    "    \"enable\":\"1\","
-    "    \"allowDownload\":\"1\","
-    "    \"skipSmallerThan\":\"1048576\","
-    "    \"skipExtensions\":\"\","
-    "    \"catchExtensions\":\"\","
-    "    \"skipServersEnabled\":\"0\","
-    "    \"skipServers\":\"\","
-    "    \"skipIfKeyPressed\":\"0\""
-    "  }"
-    "}"
-    "}";
 
 static FILE *g_log_file = NULL;
 static char g_exe_dir[1024] = ".";
 static char g_log_path[1200] = "wenativehost.log";
-static char g_settings_path[1200] = "wenativehost_settings.json";
 static ipc_handle_t g_ludo_ipc = IPC_INVALID_HANDLE;
 static int g_ludo_connected = 0;
 static volatile int keep_running = 1;
@@ -115,8 +90,6 @@ static void init_runtime_paths(void) {
 #endif
 
     join_path(g_log_path, sizeof(g_log_path), g_exe_dir, "wenativehost.log");
-    join_path(g_settings_path, sizeof(g_settings_path), g_exe_dir,
-              "wenativehost_settings.json");
 }
 
 static int file_exists(const char *path) {
@@ -217,61 +190,6 @@ static int native_write_message(const char *json_str) {
     if (fwrite(json_str, 1, length, stdout) != length)
         return 0;
     fflush(stdout);
-    return 1;
-}
-
-static char *load_saved_settings_json(void) {
-    FILE *fp;
-    long size;
-    char *buf;
-    size_t read_bytes;
-
-    fp = fopen(g_settings_path, "rb");
-    if (!fp) return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-    size = ftell(fp);
-    if (size <= 0) {
-        fclose(fp);
-        return NULL;
-    }
-    if (fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-
-    buf = (char *)malloc((size_t)size + 1);
-    if (!buf) {
-        fclose(fp);
-        return NULL;
-    }
-
-    read_bytes = fread(buf, 1, (size_t)size, fp);
-    fclose(fp);
-    if (read_bytes != (size_t)size) {
-        free(buf);
-        return NULL;
-    }
-    buf[size] = '\0';
-    return buf;
-}
-
-static int save_settings_json(const char *json_text) {
-    FILE *fp;
-    size_t len;
-
-    if (!json_text || json_text[0] == '\0') return 0;
-    fp = fopen(g_settings_path, "wb");
-    if (!fp) return 0;
-    len = strlen(json_text);
-    if (fwrite(json_text, 1, len, fp) != len) {
-        fclose(fp);
-        return 0;
-    }
-    fclose(fp);
-    log_msg("Saved extension settings to %s", g_settings_path);
     return 1;
 }
 
@@ -492,53 +410,6 @@ static void write_handshake_response(const char *id) {
     native_write_message(resp);
 }
 
-static void write_ui_strings_response(const char *id) {
-    char resp[256];
-    snprintf(resp, sizeof(resp),
-             "{\"id\":\"%s\",\"type\":\"ui_strings\",\"error\":\"\",\"strings\":{}}",
-             id ? id : "");
-    native_write_message(resp);
-}
-
-static void write_query_settings_response(const char *id) {
-    char *saved_settings = load_saved_settings_json();
-    const char *settings_json = saved_settings ? saved_settings : g_default_settings_json;
-    size_t needed = strlen(id ? id : "") + strlen(settings_json) + 128;
-    char *resp = (char *)malloc(needed);
-
-    if (!resp) {
-        free(saved_settings);
-        return;
-    }
-
-    snprintf(resp, needed,
-             "{\"id\":\"%s\",\"type\":\"query_settings\",\"error\":\"\","
-             "\"settings\":%s}",
-             id ? id : "", settings_json);
-    native_write_message(resp);
-    free(resp);
-    free(saved_settings);
-}
-
-static void write_post_settings_response(const char *id, int success) {
-    char resp[256];
-    snprintf(resp, sizeof(resp),
-             "{\"id\":\"%s\",\"type\":\"post_settings\",\"error\":\"%s\","
-             "\"result\":\"%s\"}",
-             id ? id : "",
-             success ? "" : "settings_save_failed",
-             success ? "1" : "0");
-    native_write_message(resp);
-}
-
-static void write_key_state_response(const char *id) {
-    char resp[256];
-    snprintf(resp, sizeof(resp),
-             "{\"id\":\"%s\",\"type\":\"key_state\",\"error\":\"\",\"pressed\":0}",
-             id ? id : "");
-    native_write_message(resp);
-}
-
 static void write_basic_result_response(const char *id, const char *type,
                                         const char *error, const char *result) {
     char resp[256];
@@ -605,52 +476,6 @@ static void handle_message(const native_message_t *msg) {
 
     if (strcmp(type, "handshake") == 0) {
         write_handshake_response(id);
-        cJSON_Delete(root);
-        return;
-    }
-
-    if (strcmp(type, "ui_strings") == 0) {
-        write_ui_strings_response(id);
-        cJSON_Delete(root);
-        return;
-    }
-
-    if (strcmp(type, "query_settings") == 0) {
-        write_query_settings_response(id);
-        cJSON_Delete(root);
-        return;
-    }
-
-    if (strcmp(type, "post_settings") == 0) {
-        int success = 0;
-        cJSON *post_settings = cjson_get_object(root, "post_settings");
-        if (post_settings) {
-            char *settings_json = cJSON_PrintUnformatted(post_settings);
-            if (settings_json) {
-                success = save_settings_json(settings_json);
-                cJSON_free(settings_json);
-            }
-        }
-        write_post_settings_response(id, success);
-        cJSON_Delete(root);
-        return;
-    }
-
-    if (strcmp(type, "key_state") == 0) {
-        write_key_state_response(id);
-        cJSON_Delete(root);
-        return;
-    }
-
-    if (strcmp(type, "fdm_json_task") == 0) {
-        char json_task[512] = {0};
-        const char *json_task_s = cjson_get_string(root, "json");
-        if (json_task_s) snprintf(json_task, sizeof(json_task), "%s", json_task_s);
-        if (strstr(json_task, "optionsClick")) {
-            if (!focus_ludo_window(1))
-                try_launch_ludo();
-        }
-        write_basic_result_response(id, type, "", "1");
         cJSON_Delete(root);
         return;
     }
@@ -731,15 +556,6 @@ static void handle_message(const native_message_t *msg) {
         } else {
             write_basic_result_response(id, type, "ludo_not_running", "0");
         }
-        cJSON_Delete(root);
-        return;
-    }
-
-    if (strcmp(type, "browser_proxy") == 0 ||
-        strcmp(type, "network_request_notification") == 0 ||
-        strcmp(type, "browser_download_state_report") == 0 ||
-        strcmp(type, "shutdown") == 0) {
-        write_basic_result_response(id, type, "", "1");
         cJSON_Delete(root);
         return;
     }

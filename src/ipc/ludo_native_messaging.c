@@ -22,7 +22,7 @@
 #include <unistd.h>
 #endif
 
-#define LUDO_NATIVE_SERVER_NAME "fdm_ipc"
+#define LUDO_NATIVE_SERVER_NAME "ludo_ipc"
 #define LUDO_NATIVE_MAX_MESSAGE (5 * 1024 * 1024)
 
 extern TaskQueue g_url_queue;
@@ -220,7 +220,6 @@ static int handle_create_downloads(const char *id, cJSON *create_downloads,
         char user_agent[1024] = {0};
         char document_url[4096] = {0};
         char post_data[4096] = {0};
-        char youtube_mode[32] = {0};
         int should_route_plugin;
         int added = 0;
 
@@ -245,18 +244,8 @@ static int handle_create_downloads(const char *id, cJSON *create_downloads,
                               document_url, sizeof(document_url));
         cjson_get_string_into(download_obj, "httpPostData",
                               post_data, sizeof(post_data));
-        cjson_get_string_into(download_obj, "youtubeChannelVideosDownload",
-                              youtube_mode, sizeof(youtube_mode));
 
         should_route_plugin = !catched_downloads && url_is_plugin_video_host(url);
-
-        if (youtube_mode[0] != '\0' && strcmp(youtube_mode, "0") != 0 &&
-            !should_route_plugin) {
-            gui_log(LOG_WARNING,
-                    "Browser extension requested unsupported video-page download: %s",
-                    url);
-            continue;
-        }
 
         if (should_route_plugin) {
             added = route_url_to_plugin_worker(url, "video/page URL");

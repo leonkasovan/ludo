@@ -1,49 +1,129 @@
-<!-- CODEGRAPH_START -->
-## CodeGraph
+<!-- CODEBASE_MEMORY_START -->
+## Codebase Memory (codebase-memory-mcp)
 
-This project has a CodeGraph MCP server (`codegraph_*` tools) configured. CodeGraph is a tree-sitter-parsed knowledge graph of every symbol, edge, and file. Reads are sub-millisecond and return structural information grep cannot.
+This project is indexed in **codebase-memory-mcp**, a tree-sitter/AST-based
+knowledge graph of symbols, files, and edges. It is the project's code-intelligence
+index — reach for these tools before reading files or grepping.
 
-### MANDATORY: codegraph first, always
+- **Project id:** `C-Projects-ludo` (root: `C:/Projects/ludo`)
+- Always pass the project id above, never the folder name, as the `project` argument.
+- Tool names are prefixed `mcp__codebase_memory_mcp_` in this client
+  (e.g. `mcp__codebase_memory_mcp_search_graph`); the bare names in the tables
+  below are shorthand.
 
-**You are FORBIDDEN from using `grep` / `rg` / `Select-String` for code exploration.** The ONLY exception is searching for literal text in comments, log messages, documentation, or hardcoded strings. For everything else — finding symbols, tracing call graphs, locating definitions, exploring file structure — use the codegraph tools below.
+### MANDATORY: graph first, always
+
+Do not use `grep` / `rg` / `Select-String` or a read-many-files loop to explore code
+structure. Use the graph tools below. Literal-text search in comments, log messages,
+docs, and hardcoded strings is the only exception (and `search_code` covers most of it).
 
 | You want to do this | ❌ NEVER use | ✅ MUST use |
 |---|---|---|
-| Find where a function is defined | `grep "function_name"` | `codegraph_search` |
-| Find who calls a function | `grep "function_name"` across files | `codegraph_callers` |
-| Find what a function calls | Read the source | `codegraph_callees` |
-| Understand a feature's architecture | Read multiple files | `codegraph_context` |
-| See source of several related symbols | Read each file individually | `codegraph_explore` |
-| Explore directory structure | `ls` / `Get-ChildItem` | `codegraph_files` |
-| Assess impact of a change | Manual grep across codebase | `codegraph_impact` |
-| Get a function's signature | `grep` + `read` | `codegraph_node` |
+| Find a symbol by name or concept | `grep "name"` across files | `search_graph` |
+| Search literal code text | `rg` / `grep` | `search_code` |
+| Get a function's source / signature | `read` the whole file | `get_code_snippet` |
+| List declarations in a file | `read` the file | `get_file_outline` |
+| Find who calls a function | `grep` across files | `trace_path` (`direction: inbound`) |
+| Find what a function calls | read the source | `trace_path` (`direction: outbound`) |
+| Multi-hop / aggregate / cross-service query | manual file walking | `query_graph` (Cypher) |
+| Understand overall architecture | open many files | `get_architecture` |
+| Assess impact of uncommitted changes | manual grep | `detect_changes` |
+| Check index health / coverage | guess | `index_status`, `check_index_coverage` |
 
 ### Tool reference
 
 | Question | Tool |
 |---|---|
-| "Where is X defined?" / "Find symbol named X" | `codegraph_search` |
-| "What calls function Y?" | `codegraph_callers` |
-| "What does Y call?" | `codegraph_callees` |
-| "What would break if I changed Z?" | `codegraph_impact` |
-| "Show me Y's signature / source / docstring" | `codegraph_node` |
-| "Give me focused context for a task/area" | `codegraph_context` |
-| "See several related symbols' source at once" | `codegraph_explore` |
-| "What files exist under path/" | `codegraph_files` |
-| "Is the index healthy?" | `codegraph_status` |
+| "Where is X defined?" / concept search | `search_graph` (`query`, `name_pattern`, `qn_pattern`, `file_pattern`, `semantic_query`) |
+| "What calls Y?" / "What does Y call?" | `trace_path` (`function_name` = **full qn**, `direction`, `depth`, `mode: calls`) |
+| "Show Y's source" | `get_code_snippet` (`qualified_name`; `start_line` + `max_lines` to page long bodies) |
+| "What's declared in file.c" | `get_file_outline` (`file_path`, repository-relative) |
+| "Which symbols/files mention this text?" | `search_code` (`compact` / `full` / `files`) |
+| "Complex multi-hop or aggregation" | `query_graph` (Cypher; `get_graph_schema` for the schema) |
+| "Layers, packages, entry points, hotspots" | `get_architecture` (`aspects`; **avoid `routes`** — see below) |
+| "What do my uncommitted edits affect?" | `detect_changes` (`scope: impact`) |
+| "Is the index ready / fresh?" | `index_status`, `check_index_coverage` |
+| "Re-index the repo" | `index_repository` (`repo_path: "C:/Projects/ludo"`, `mode: full`) |
 
 ### Rules of thumb
 
-- **Answer directly — don't delegate exploration.** For "how does X work" / architecture / trace questions, answer with 2-3 codegraph calls: `codegraph_context` first, then ONE `codegraph_explore` for the source of the symbols it surfaces. Codegraph IS the pre-built index, so spawning a separate file-reading sub-task/agent — or running a grep + read loop — repeats work codegraph already did and costs more for the same answer.
-- **Trust codegraph results.** They come from a full AST parse. Do NOT re-verify them with grep — that's slower, less accurate, and wastes context.
-- **Don't chain `codegraph_search` + `codegraph_node`** when you just want context — `codegraph_context` is one call.
-- **Don't loop `codegraph_node` over many symbols** — one `codegraph_explore` call returns several symbols' source grouped in a single capped call, while each separate node/Read call re-reads the whole context and costs far more.
-- **Index lag**: the file watcher debounces ~500ms behind writes; don't re-query immediately after editing a file in the same turn.
+- **`search_graph` → one `get_code_snippet`/`trace_path`.** Resolve the exact
+  `qualified_name` first; don't guess names.
+- **`trace_path` rejects bare names.** `function_name: "new_download"` returns
+  `{"error":"function not found"}`. Call `search_graph(name_pattern: "new_download")`
+  first — its grouped rows give `qn_prefix` + `name`; the real symbol is
+  `lua_ludo_new_download` under `C-Projects-ludo.src.ludo_module`. Always pass the
+  assembled full qn.
+- **`get_architecture` `routes` is noise here.** In this C codebase it harvests
+  format strings and OAuth URL literals (`"\\xe0\\x00"`, `"/MATCH:"`,
+  `"/me/drive/root/children"`) — not real routes. Use `overview`, `languages`,
+  `packages`, `entry_points`, `hotspots`, `boundaries`, `layers`, `clusters`.
+- **Anchor path filters.** `file_pattern: "src/**"` correctly scopes to `src/`, but
+  Cypher `file_path CONTAINS 'src/'` also matches `third_party/lua-5.2.4/src/`.
+  This repo indexes `third_party/` (curl, zstd, libui-ng, lua) and `tools/`, so
+  unfiltered searches surface vendored code — filter to `src/`, `plugins/`, or
+  `lualib/` when you want Ludo's own code.
+- **Prefer `trace_path` over Cypher** for callers/callees; reach for `query_graph`
+  only for multi-hop or aggregation that `trace_path` can't express.
+- **Trust the graph.** Don't re-verify results with grep or another file sweep.
+- **Don't delegate exploration to a sub-agent** for questions the graph can answer
+  in 2–3 calls.
+- **Coverage is best-effort.** `check_index_coverage` and `graph: "missed"` report
+  gaps; a clean result is not proof of completeness. If a symbol is genuinely
+  missing, read the file directly.
+- **Index lag / freshness:** auto-sync only watches the project of the *active* MCP
+  session. If `index_status` reports `watch.watched: false`
+  (`reason: "not_registered"`), the graph is a snapshot — re-run `index_repository`
+  after significant edits.
+- **Indexing aborts if files change mid-run.** Finish all edits first, then index.
 
-### If `.codegraph/` doesn't exist
+### Indexing this project
 
-The MCP server returns "not initialized." Ask the user: *"I notice this project doesn't have CodeGraph initialized. Want me to run `codegraph init -i` to build the index?"*
-<!-- CODEGRAPH_END -->
+```
+index_repository { "repo_path": "C:/Projects/ludo", "mode": "full" }
+```
+
+- `mode`: `full` (semantics included), `moderate`, or `fast` (no semantics).
+- A full index of this repo takes ~40-50 s, but the MCP client times out at
+  ~30 s, returning `failure: timeout` with **"the request outcome is unknown"**.
+  While the index is still running, `status: true` times out too — so do not
+  retry over MCP. Run the CLI instead from the repo root:
+  ```
+  "C:/Users/Administrator/AppData/Local/Programs/codebase-memory-mcp/codebase-memory-mcp.exe" \
+      cli --progress index_repository '{"repo_path":"C:/Projects/ludo","mode":"full"}'
+  ```
+- Verify afterwards with `list_projects` (expect `C-Projects-ludo`) and
+  `index_status { "project": "C-Projects-ludo" }`.
+
+### Call forms that will fail validation
+
+- `check_index_coverage`: `diagnostics` accepts only `"none"` or `"full"` —
+  `"summary"` is rejected. (`index_status` does accept `"summary"`.)
+- Every tool needs `project: "C-Projects-ludo"`. `search_graph` takes
+  `query` **or** `semantic_query`, never both.
+- `get_architecture` `system_structure` must be requested alone (no `path`).
+
+### Known coverage gaps (from `index_status`)
+
+- 365 files partially parsed; 2 wholly unusable (`ludo_scripting.htm`,
+  `third_party/curl-8.19.0/lib/Makefile.inc`) — read those directly.
+- 33 files not indexed (gitignored, e.g. `package.json`, `ludo.log`, `dl_items.db`).
+- `ludo_scripting.md` and `AGENTS.md` are prose; use `read`, not the graph.
+
+### Other mounted tools (rarely needed)
+
+`ingest_traces` (record observed runtime calls), `manage_adr` (architecture
+decision records — none exist yet), `compare_graphs` (diff two snapshots),
+`delete_project`, `get_graph_schema` (labels/edges + `diagnostics: full` for
+queryable properties).
+
+### Freshness
+
+`index_status` reports `watch: { watched: true, strategy: "git",
+poll_interval_ms: 7000 }` when a session owns the index. If it reports
+`watched: false` (`reason: "not_registered"`), the graph is a stale snapshot —
+re-run `index_repository` after edits.
+<!-- CODEBASE_MEMORY_END -->
 
 # Ludo Project Guidance
 
@@ -100,6 +180,9 @@ cmake --build build --target ludocon --parallel
 
 # Install to local directory (all assets copied here)
 cmake --install build --prefix install
+
+# Stage + validate the browser extension (no compile, just checks)
+cmake --build build --target browser_ext
 
 # Create distribution package (ludo-<version>.zip)
 cmake --build build --target package
@@ -351,6 +434,9 @@ ludo.logInfo("=== MyPlugin test done ===")
 | `src/ludo_module.c` | C implementation of `ludo` global |
 | `src/download_manager.c` | Threaded download queue; owns the global `CURLSH` share handle (DNS, SSL session, connection pool) initialized at startup |
 | `src/main.c` | Entry point; `-s scriptfile.lua` runs standalone |
+| `src/browser_ext.c` | Registers/unregisters the native-messaging host manifest with installed Chromium browsers |
+| `browser_ext/` | The browser extension source (MV3); shipped unpacked, nothing to compile |
+| `src/ipc/wenativehost.c` | Native messaging host Chrome spawns; forwards requests to Ludo over the `ludo_ipc` pipe |
 | `ludo_scripting.md` | Full scripting API reference (read this for detailed docs) |
 | `install/ludo.log` | Runtime log — all `ludo.log*()` calls write here |
 | `third_party/curl-8.19.0/` | curl 8.19.0 for Windows build (static, Schannel) |
@@ -398,7 +484,98 @@ See `ludo_scripting.md` §7 for the full guide. Summary:
 
 ---
 
-## 8. Known Build Quirks
+## 8. Browser Extension
+
+Ludo ships an unpacked Chromium extension (Chrome, Edge, Brave, Vivaldi, Opera)
+that sends downloads to the GUI. It talks to `src/ipc/wenativehost.c` over
+Chrome native messaging; the host forwards to Ludo over the `ludo_ipc` pipe.
+
+```
+extension --stdio native messaging--> wenativehost.exe --pipe ludo_ipc--> ludo.exe
+```
+
+Full details live in `browser_ext/README.md`. The essentials:
+
+### Build / install
+
+```bash
+cmake --build build --target browser_ext    # stage + validate into build/browser_ext/
+cmake --install build --prefix install      # copies it to install/browser_ext/
+```
+
+Nothing is compiled. The `browser_ext` target exists to catch packaging
+mistakes Chrome would otherwise only report as *"Failed to load extension"*:
+a manifest that does not parse, a referenced file that was renamed, or an
+extension ID that no longer matches `LUDO_EXT_ID` in `src/browser_ext.c`.
+
+### Registering the native host
+
+Menu: **Tools → Browser Extension Status / Register / Unregister**.
+
+* **Status** is read-only and reports `[ok]`, `[stale]`, or `[none]` per
+  installed browser — use it first when the popup says *not connected*.
+* **Register** inspects each existing registry entry before writing, so a valid
+  entry is left untouched (reported `already registered`) and only missing or
+  stale ones are (re)written. The manifest is only rewritten when its content
+  actually changes.
+* **Unregister** removes the value, the empty per-host key, and finally the
+  manifest once nothing references it. It checks entries rather than installed
+  browsers, so entries left behind by an uninstalled browser are cleaned up too.
+
+All writes go to `HKCU`, so no administrator rights are needed.
+
+### Invariants that must stay in sync
+
+Three places encode the same extension ID
+`jidabadbdocbfjnlneanlmlebkapnocn`:
+
+| Place | Field |
+|---|---|
+| `browser_ext/manifest.json` | `key` (pins the ID Chrome assigns) |
+| `src/browser_ext.c` | `LUDO_EXT_ID` |
+| `browser_ext/README.md` | the id shown in docs |
+
+`cmake --build build --target browser_ext` fails when they disagree. If Chrome
+and the host disagree, `connectNative()` is refused with *"Access to the
+specified native messaging host is forbidden"*.
+
+### Testing the host without a browser
+
+`wenativehost.exe` speaks length-prefixed JSON over stdin/stdout and can be driven
+directly, which is the fastest way to check the protocol after a change:
+
+```python
+import subprocess, struct, json, os
+def frame(o):
+    b = json.dumps(o).encode(); return struct.pack('<I', len(b)) + b
+exe = os.path.join('install', 'wenativehost.exe')   # relative slash paths fail on Windows
+msgs = [{"id":"1","type":"handshake","handshake":{"api_version":"1"}}]
+out = subprocess.run([exe], input=b''.join(frame(m) for m in msgs),
+                     capture_output=True, timeout=60).stdout
+print(out[4:])
+```
+
+Reply shapes differ per task and are easy to get wrong:
+
+| Request | Reply shape |
+|---|---|
+| `handshake` | `{id, error, version}` — **no `result` field** |
+| `create_downloads` | `{id, error, result}` (`result: "1"` on success) |
+| `video_sniffer` | `{id, error, videoSniffer:{result}}` — status is nested |
+| `window` | `{id, type, error, result}` |
+
+Those four are the entire protocol. Anything else is answered with
+`{error: "unknown_task", result: "0"}`. The host used to also accept a set of
+Free Download Manager extension tasks (`query_settings`, `post_settings`,
+`ui_strings`, `key_state`, `fdm_json_task`, `browser_proxy`,
+`network_request_notification`, `browser_download_state_report`, `shutdown`);
+they were removed along with FDM's extracted extension, since nothing in
+`browser_ext/` ever sends them. Add a handler in `handle_message()` only when
+`browser_ext/src/` actually sends that type.
+
+---
+
+## 9. Known Build Quirks
 
 - **w64devkit environment:** All build commands (`cmake`, `gcc`, `ninja`) **must**
   run inside the w64devkit shell (`C:\w64devkit\w64devkit.exe`). PowerShell or
@@ -425,7 +602,7 @@ See `ludo_scripting.md` §7 for the full guide. Summary:
 - **Linux build requirements:** cmake, gcc, libgtk-3-dev (for GUI),
   libcurl4-openssl-dev. The system curl installation is used as-is.
   
-## 9. Plugin Reference from yt-dlp
+## 10. Plugin Reference from yt-dlp
 
 We can use yt-dlp extractor source code (C:\Projects\yt-dlp-2026.03.17\yt_dlp\extractor\facebook.py) and yt-dlp.log as reference for making ludo plugin.
 Run `yt-dlp.exe --cookies downloads\facebook_cookies.txt  --print-traffic -v https://www.facebook.com/reel/1520832029440197 >yt-dlp.log 2>&1` and check yt-dlp.log

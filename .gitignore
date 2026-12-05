@@ -17,3 +17,4 @@ package.json
 # Exported browser cookie jars (contain live session tokens)
 *_cookies.txt
 cookie-*.txt
+plugins/spotify_cookie.txt
