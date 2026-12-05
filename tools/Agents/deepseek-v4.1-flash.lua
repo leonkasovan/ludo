@@ -113,16 +113,20 @@ function M.build_tools_json()
     for name, t in pairs(M.tools_registry) do
         tools[#tools + 1] = {
             type     = "function",
-            function_ = {
+            -- "function" is a Lua keyword, so it cannot be a table key here.
+            -- A sentinel that cannot occur in user data is substituted below;
+            -- replacing the literal "function_" would also rewrite any tool
+            -- description or schema string that happened to contain it.
+            ["\1function"] = {
                 name        = name,
                 description = t.description,
                 parameters  = t.parameters or { type = "object", properties = {} },
             },
         }
     end
-    -- "function" is a Lua keyword — rename after encoding
     local body = json.encode({ tools = tools })
-    body = body:gsub('"function_"', '"function"')
+    -- cjson escapes the control character, so match its \u0001 form.
+    body = body:gsub('\\u0001function"', 'function"')
     return body
 end
 
@@ -139,6 +143,11 @@ local function resolve_safe_path(path)
     path = path:gsub("\\", "/")
     if path:find("..", 1, true) then
         return nil, "Path traversal not allowed"
+    end
+    -- Reject characters that are invalid in Windows file names or that would
+    -- let a path escape its root through cmd.exe globbing or URL decoding.
+    if path:find('[<>:"|?*]') or path:find("%%") then
+        return nil, "Path contains invalid characters"
     end
     local ok = false
     for _, root in ipairs(ALLOWED_ROOTS) do
@@ -162,6 +171,22 @@ end
 M.resolve_safe_path = resolve_safe_path
 M.read_whole        = read_whole
 M.clamp             = clamp
+
+-- True when `url` is an absolute http(s) URL. Tool arguments come from the
+-- model, so anything else (file://, javascript:, bare paths) is rejected
+-- before it reaches the C http layer.
+function M.is_http_url(url)
+    if type(url) ~= "string" then return false end
+    return url:match("^https?://[^%s/]+") ~= nil
+end
+
+-- True for the file types the agent may read or list: Lua sources and docs.
+-- Kept in step with resolve_safe_path's roots; extensions outside this set
+-- (cookie jars, .txt dumps, binaries) stay out of the model's reach.
+function M.is_source_path(path)
+    if type(path) ~= "string" then return false end
+    return path:match("%.lua$") ~= nil or path:match("%.md$") ~= nil
+end
 
 M.register_tool("http_get",
     "Perform an HTTP GET request and return the response body text.",
@@ -259,41 +284,17 @@ M.register_tool("fs_read",
     function(args)
         local path, err = resolve_safe_path(args.path)
         if not path then return nil, err end
+        if not M.is_source_path(path) then
+            return nil, "Only .lua and .md source files can be read"
+        end
         local data = read_whole(path)
         if not data then return nil, "File not found: " .. path end
         return clamp(data)
     end)
 
-M.register_tool("fs_write",
-    "Write/create a Lua plugin file under plugins/ (or tools/Agents/). Creates parent dirs. Fails if the file exists unless overwrite=true. Returns bytes written.",
-    {
-        type = "object",
-        properties = {
-            path      = { type = "string", description = 'Target file path, e.g. "plugins/tumblr.lua"' },
-            content   = { type = "string", description = "Full file content to write" },
-            overwrite = { type = "boolean", description = "Allow overwriting an existing file (default false)" },
-        },
-        required = { "path", "content" },
-    },
-    function(args)
-        local path, err = resolve_safe_path(args.path)
-        if not path then return nil, err end
-        local content = tostring(args.content or "")
-        local existing = read_whole(path)
-        if existing and args.overwrite ~= true then
-            return nil, "File already exists (" .. #existing .. " bytes); pass overwrite=true to replace it"
-        end
-        -- create parent directories
-        local dir = path:match("^(.-)[^/]+$") or ""
-        if dir ~= "" then
-            os.execute('mkdir "' .. dir:gsub("/", "\\\\") .. '" 2>nul')
-        end
-        local f = io.open(path, "wb")
-        if not f then return nil, "Cannot open for writing: " .. path end
-        f:write(content)
-        f:close()
-        return (existing and "Overwrote " or "Wrote ") .. #content .. " bytes to " .. path
-    end)
+-- fs_write is intentionally absent: the agent may read plugins to learn their
+-- style, but never writes to disk. Generated plugins are returned to the user
+-- for review (see tools/Agents/ludo_plugin_rules.md).
 
 -- ====================================================================
 -- Request building
@@ -320,6 +321,7 @@ function M.build_body(messages, opts)
         local copy = { role = m.role, content = m.content }
         if m.tool_calls then copy.tool_calls = m.tool_calls end
         if m.tool_call_id then copy.tool_call_id = m.tool_call_id end
+        if m.reasoning_content then copy.reasoning_content = m.reasoning_content end
         if m.name then copy.name = m.name end
         msgs[#msgs + 1] = copy
     end
@@ -349,21 +351,58 @@ function M.parse_response(body)
     body = body:gsub("%s*data:%s*%[DONE%]%s*$", "")
     local ok, data = pcall(json.decode, body)
     if not ok then return nil, "JSON decode failed: " .. tostring(data) end
-    if data.error then
-        return nil, "API error: " .. tostring(data.error.message or data.error)
+    -- A body of "null" (or any non-object) decodes to a non-table value.
+    if type(data) ~= "table" then return nil, "Response is not a JSON object" end
+    local api_error = data.error
+    if api_error and api_error ~= json.null then
+        local message = type(api_error) == "table" and api_error.message or nil
+        return nil, "API error: " .. tostring(message or api_error)
     end
-    local choice = data.choices and data.choices[1]
-    if not choice then return nil, "No choices in response" end
-    local msg = choice.message or {}
+    -- Every level below comes straight off the wire. cjson turns JSON null
+    -- into a truthy userdata sentinel, so each must be type-checked before it
+    -- is indexed: an exception here would escape before the caller's
+    -- completion callback runs and leave the UI waiting forever.
+    local choices = data.choices
+    if type(choices) ~= "table" then
+        return nil, "Invalid response: 'choices' is not an array"
+    end
+    local choice = choices[1]
+    if type(choice) ~= "table" then
+        return nil, "Invalid response: no usable entry in 'choices'"
+    end
+    local msg = choice.message
+    if type(msg) ~= "table" then
+        return nil, "Invalid response: 'message' is not an object"
+    end
+    -- content may be JSON null (a truthy cjson userdata) when the reply is
+    -- tool-calls-only; normalise anything non-string to "".
     local resp = {
-        content      = msg.content or "",
-        reasoning    = msg.reasoning_content or nil,
+        content      = type(msg.content) == "string" and msg.content or "",
+        reasoning    = type(msg.reasoning_content) == "string" and msg.reasoning_content or nil,
         finish_reason = choice.finish_reason,
         usage        = data.usage,
         model        = data.model,
     }
-    if msg.tool_calls and #msg.tool_calls > 0 then
-        resp.tool_calls = msg.tool_calls
+    -- cjson decodes JSON null to a truthy userdata sentinel, not nil.
+    -- Reject malformed calls before dispatching any part of the round.
+    if type(msg.tool_calls) == "table" then
+        for _, tc in ipairs(msg.tool_calls) do
+            local fn = type(tc) == "table" and (tc.function_ or tc["function"])
+            if type(fn) ~= "table" or type(tc.id) ~= "string" or tc.id == ""
+                or type(fn.name) ~= "string" or fn.name == ""
+                or type(fn.arguments) ~= "string" then
+                return nil, "Invalid response: malformed tool call"
+            end
+        end
+        if #msg.tool_calls > 0 then resp.tool_calls = msg.tool_calls end
+    elseif msg.tool_calls ~= nil and msg.tool_calls ~= json.null then
+        return nil, "Invalid response: 'tool_calls' is not an array"
+    end
+    -- A reply carrying neither text nor a usable tool call is not a usable
+    -- response, unless the turn was explicitly cut short (finish_reason set):
+    -- that case is surfaced so the caller can see it stopped on the token cap.
+    if resp.content == "" and not resp.tool_calls and not resp.finish_reason then
+        return nil, "Empty response (no content and no tool calls)"
     end
     return resp
 end
@@ -375,8 +414,11 @@ end
 -- Execute resp.tool_calls; append the assistant msg + tool results to
 -- history. Returns the tool result messages (also already in history).
 local function run_tool_round(history, resp, on_event)
-    -- assistant message (with tool_calls) must go back to the API verbatim
+    -- assistant message (with tool_calls) must go back to the API verbatim.
+    -- reasoning_content is echoed too: thinking models require their prior
+    -- reasoning in follow-up turns, and the API rejects the message without it.
     local assistant_msg = { role = "assistant", content = resp.content }
+    if resp.reasoning then assistant_msg.reasoning_content = resp.reasoning end
     if resp.tool_calls then assistant_msg.tool_calls = resp.tool_calls end
     history[#history + 1] = assistant_msg
     if on_event then on_event("assistant", assistant_msg) end
@@ -406,6 +448,7 @@ function M.chat(messages, opts)
     for _, m in ipairs(messages) do history[#history + 1] = m end
     local rounds = 0
     local max_rounds = opts.max_tool_rounds or 8
+    local retried_empty = false
 
     while true do
         local resp, err = M.raw_chat(history, opts)
@@ -414,20 +457,40 @@ function M.chat(messages, opts)
         -- and finish=length with empty content. Retry once at full budget.
         if resp.finish_reason == "length" and resp.content == ""
            and (not resp.tool_calls or #resp.tool_calls == 0)
+           and not retried_empty
            and (opts.max_tokens or M.max_tokens) < M.max_tokens then
+            retried_empty = true
             if opts.on_event then opts.on_event("retry", { why = "empty reply, finish=length — retrying at max_tokens=" .. M.max_tokens }) end
             local retry_opts = {}
             for k, v in pairs(opts) do retry_opts[k] = v end
             retry_opts.max_tokens = M.max_tokens
             local resp2, err2 = M.raw_chat(history, retry_opts)
-            if resp2 then return resp2 end
-            return resp, err   -- fall back to the original (truncated) result
+            if resp2 then
+                -- Re-evaluate the retried reply rather than returning it:
+                -- it may itself carry tool calls that must still run. The
+                -- escalated budget also carries into later rounds so the turn
+                -- does not fall back to the truncated cap.
+                resp = resp2
+                opts = retry_opts
+            else
+                return resp, err   -- fall back to the original (truncated) result
+            end
         end
         if not resp.tool_calls or not opts.enable_tools then
             return resp
         end
         rounds = rounds + 1
         if rounds > max_rounds then
+            -- Do not silently drop the pending tool calls: tell the caller the
+            -- turn was cut off and why, so the UI can show it instead of an
+            -- empty reply.
+            resp.tool_round_limit = true
+            if resp.content == "" then
+                resp.content = string.format(
+                    "[agent] stopped after %d tool rounds without a final answer. "
+                    .. "The model kept requesting tools; raise max_tool_rounds "
+                    .. "or narrow the request.", max_rounds)
+            end
             return resp, nil
         end
         run_tool_round(history, resp, opts.on_event)
@@ -470,7 +533,7 @@ function M.chat_async(messages, opts, callback)
 
     local function round()
         local body = M.build_body(history, opts)
-        http.post_async(M.base_url .. "/chat/completions", body, {
+        local queued, queue_err = http.post_async(M.base_url .. "/chat/completions", body, {
             headers = {
                 ["Authorization"] = "Bearer " .. M.api_key,
                 ["Content-Type"]  = "application/json",
@@ -508,12 +571,28 @@ function M.chat_async(messages, opts, callback)
             end
             rounds = rounds + 1
             if rounds > max_rounds then
+                -- Same notice as the synchronous path: a tool-only reply at
+                -- the limit must not reach the UI looking like a blank but
+                -- successful answer.
+                resp.tool_round_limit = true
+                if resp.content == "" then
+                    resp.content = string.format(
+                        "[agent] stopped after %d tool rounds without a final answer. "
+                        .. "The model kept requesting tools; raise max_tool_rounds "
+                        .. "or narrow the request.", max_rounds)
+                end
                 callback(resp, nil)
                 return
             end
             run_tool_round(history, resp, opts.on_event)
             round()
         end)
+        -- post_async returns false (plus a reason) when the request could not
+        -- be queued. Without this the callback never fires and the caller
+        -- waits forever, so surface it as the round's failure.
+        if queued == false then
+            callback(nil, queue_err or "HTTP request could not be queued")
+        end
     end
 
     round()

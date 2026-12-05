@@ -16,9 +16,13 @@ end
 
 function plugin.validate(url)
     if type(url) ~= "string" then return false end
-    -- dailymotion.com/video/XID (with or without www)
-    if url:match("^https?://dailymotion%.%a+/video/") then return true end
-    if url:match("^https?://www%.dailymotion%.%a+/video/") then return true end
+    -- dailymotion.com/video/XID (with or without www/touch/geo)
+    if url:match("^https?://[%w%.]*dailymotion%.[%a]+/video/") then return true end
+    -- dailymotion.com/embed/video/XID and /swf/video/XID
+    if url:match("^https?://[%w%.]*dailymotion%.[%a]+/embed/video/") then return true end
+    if url:match("^https?://[%w%.]*dailymotion%.[%a]+/swf/video/") then return true end
+    -- dailymotion.com/player.html?video=XID
+    if url:match("^https?://[%w%.]*dailymotion%.[%a]+/player[%w%.]*%.html%?") then return true end
     -- geo.dailymotion.com/player
     if url:match("^https?://geo%.dailymotion%.com/player") then return true end
     -- dai.ly/XID (short URL)
@@ -31,7 +35,11 @@ end
 
 function plugin.process(url)
     -- Extract video ID (xid)
-    local video_id = url:match("dailymotion%.%a+/video/([%w]+)")
+    local video_id = url:match("dailymotion%.[%a]+/video/([%w]+)")
+        or url:match("dailymotion%.[%a]+/embed/video/([%w]+)")
+        or url:match("dailymotion%.[%a]+/swf/video/([%w]+)")
+        or url:match("dailymotion%.[%a]+/player[%w%.]*%.html%?[^#]*[?&]video=([%w]+)")
+        or url:match("dailymotion%.[%a]+/player[%w%.]*%.html%?video=([%w]+)")
         or url:match("dai%.ly/([%w]+)")
         or url:match("geo%.dailymotion%.com/player%?.*[?&]video=([%w]+)")
         or url:match("geo%.dailymotion%.com/player/[%w]+%.html%?.*[?&]video=([%w]+)")

@@ -83,6 +83,9 @@ end
 
 function plugin.validate(url)
     if type(url) ~= "string" then return false end
+    -- Short share links (fb.watch/<id>) redirect to a watch page; the page
+    -- request in process() follows the redirect to the canonical URL.
+    if url:match("^https?://[%w%.%-]*fb%.watch/[%w%-]+") then return true end
     -- Must be a facebook.com domain
     if not url:match("https?://[%w%-%.]*facebook%.com/") then
         return false
@@ -200,7 +203,26 @@ end
 
 function plugin.process(url)
     url = normalize_url(url)
-    
+
+    -- fb.watch/<id> is an opaque short link: follow it to the canonical
+    -- facebook.com URL before trying to read a video id from the path.
+    if url:match("^https?://[%w%.%-]*fb%.watch/") then
+        local _, status, headers = http.head(url, {
+            user_agent = DESKTOP_UA,
+            timeout    = TIMEOUT,
+            follow_redirects = true,
+        })
+        local final_url = http.get_last_url()
+        if status ~= 200 and status ~= 206 then
+            ludo.logError(("Facebook: fb.watch short link returned HTTP %d"):format(status))
+            return
+        end
+        if final_url and final_url ~= "" then
+            url = normalize_url(final_url)
+            ludo.logInfo("Facebook: resolved short link → " .. url)
+        end
+    end
+
     -- check if the URL is a /share/v/ID or /share/r/ID format and rewrite to watch.php?v=ID
     local share_match = url:match("/share/[%w]/([^/?]+)")
     if share_match then

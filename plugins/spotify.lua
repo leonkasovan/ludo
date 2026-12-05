@@ -39,7 +39,11 @@
 --          - open.spotify.com/api/token        -> 400 Unauthorized (TOTP)
 --          - api.spotify.com/v1/tracks/<id>    -> 403 not registered
 --          - api-partner.spotify.com/pathfinder-> 400 (needs persisted hash)
---        So this plugin saves the preview clip plus a metadata sidecar.
+--        The newer Web Player HAR confirms that the HTTP 206 media ranges are
+--        encrypted MP4: the init segment contains pssh/enca/tenc boxes, and the
+--        player requests a Widevine audio license. The capture has no preview
+--        request. Use the public embed instead of replaying captured requests.
+--        This plugin saves the preview clip plus a metadata sidecar.
 --
 -- ════════════════════════════════════════════════════════════════════════════
 --  AUTHENTICATION (optional)
@@ -48,8 +52,9 @@
 --  session (`isAnonymous: false`), giving correct regional catalogue and
 --  per-user playability.
 --
---  Export Spotify cookies in Netscape (cookies.txt) format and save as:
---      <OutputDirectory>/spotify_cookies.txt
+--  Export Spotify cookies in Netscape (cookies.txt) format and save as
+--      plugins/spotify_cookie.txt, relative to Ludo's working directory.
+--  <OutputDirectory>/spotify_cookies.txt is also accepted as a fallback.
 --
 --  The only cookie that matters is `sp_dc` (HttpOnly, .spotify.com).
 --
@@ -283,21 +288,25 @@ end
 
 -- ─── cookie handling ────────────────────────────────────────────────────────
 
-local function cookie_path()
-    local ok, outdir = pcall(ludo.getOutputDirectory)
-    if not ok or not outdir then return nil end
-    local path = outdir .. "/spotify_cookies.txt"
-    local f = io.open(path, "r")
-    if f then
-        f:close()
-        return path
+local function cookie_path(outdir)
+    for _, path in ipairs({
+        "plugins/spotify_cookie.txt",
+        outdir .. "/spotify_cookies.txt",
+    }) do
+        local f = io.open(path, "r")
+        if f then
+            f:close()
+            local cookie = http.read_cookie(path, "sp_dc")
+            if cookie and cookie ~= "" then return path end
+            ludo.logInfo("Spotify: no sp_dc cookie in " .. path)
+        end
     end
     return nil
 end
 
 -- ─── fetch + parse ──────────────────────────────────────────────────────────
 
-local function fetch_embed(kind, id)
+local function fetch_embed(kind, id, cookies)
     local path = KIND_PATH[kind] or "track"
     local embed_url = ("https://open.spotify.com/embed/%s/%s"):format(path, id)
 
@@ -306,7 +315,8 @@ local function fetch_embed(kind, id)
     local body, status = http.get(embed_url, {
         user_agent       = DESKTOP_UA,
         timeout          = REQUEST_TIMEOUT,
-        follow_redirects = true,
+        follow_redirects = not cookies,
+        cookies          = cookies,
     })
 
     if status ~= 200 then
@@ -494,20 +504,17 @@ function plugin.process(url)
         return nil
     end
 
-    -- Optional cookie jar (sp_dc). Not needed for the preview.
-    local ck = cookie_path()
-    if ck then
-        http.set_cookie(ck)
-        ludo.logInfo("Spotify: using cookie file " .. ck)
-    else
-        ludo.logInfo("Spotify: no spotify_cookies.txt, continuing anonymously")
+    -- Use the optional cookie jar only for the embed request, not for downloads.
+    local outdir = ludo.getOutputDirectory()
+    local ck = cookie_path(outdir)
+    if not ck then
+        ludo.logInfo("Spotify: no Spotify session cookie, continuing anonymously")
     end
 
-    local state = fetch_embed(kind, id)
+    local state = fetch_embed(kind, id, ck)
     if not state then return nil end
 
     local entity = tbl(tbl(state, "data"), "entity")
-    local outdir = ludo.getOutputDirectory()
 
     -- Trust the entity's own type over the URL kind (see COLLECTION_KINDS).
     local entity_type = str(entity, "type")

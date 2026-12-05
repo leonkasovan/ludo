@@ -38,7 +38,9 @@
     lbl.className = 'role';
     lbl.textContent = role;
     var body = document.createElement('div');
-    body.innerHTML = marked.parse(md);
+    // Agent replies and tool output are untrusted; do not interpret them as HTML.
+    body.textContent = md;
+    body.style.whiteSpace = 'pre-wrap';
     box.appendChild(lbl);
     box.appendChild(body);
     document.getElementById('content').appendChild(box);

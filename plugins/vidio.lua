@@ -68,10 +68,79 @@ function plugin.validate(url)
     if url:match("^https?://www%.vidio%.com/embed/%d+%-") then return true end
     if url:match("^https?://vidio%.com/live/%d+%-") then return true end
     if url:match("^https?://www%.vidio%.com/live/%d+%-") then return true end
+    -- Premier series playlist (VidioPremierIE).
+    if url:match("^https?://vidio%.com/premier/%d+/") then return true end
+    if url:match("^https?://www%.vidio%.com/premier/%d+/") then return true end
     return false
 end
 
+-- Premier series (vidio.com/premier/<id>/<slug>): the page is a playlist of
+-- watch pages, so resolve them and queue each through the URL pipeline.
+local function process_premier_series(url, display_id)
+    ludo.logInfo("Vidio: fetching premier series " .. display_id)
+
+    local api_key, err = fetch_api_key()
+    if not api_key then
+        ludo.logError("Vidio: failed to get API key: " .. tostring(err))
+        return
+    end
+
+    local data, api_err = call_vidio_api(
+        "https://api.vidio.com/content_profiles/" .. display_id .. "/playlists", api_key, nil)
+    if not data then
+        ludo.logError("Vidio: premier series API failed: " .. tostring(api_err))
+        return
+    end
+
+    -- Each playlist's `relationships.videos.links.related` is the API URL that
+    -- lists that playlist's videos; page through it to collect watch pages.
+    -- Page URLs are tracked as well as watch URLs: a `links.next` that points
+    -- back at a page already fetched would otherwise loop forever.
+    local queued = 0
+    local seen_watch, seen_pages = {}, {}
+    for _, playlist in ipairs(data.data or {}) do
+        local rel = playlist.relationships
+            and playlist.relationships.videos
+            and playlist.relationships.videos.links
+            and playlist.relationships.videos.links.related
+        local next_url = rel
+        -- cjson decodes JSON null to a truthy userdata sentinel, so the loop
+        -- condition must require a real non-empty string; `links.next: null`
+        -- is the normal end-of-list marker.
+        while type(next_url) == "string" and next_url ~= "" do
+            if seen_pages[next_url] then
+                ludo.logInfo("Vidio: pagination revisited " .. next_url .. ", stopping")
+                break
+            end
+            seen_pages[next_url] = true
+
+            local page = select(1, call_vidio_api(next_url, api_key, nil))
+            if not page then break end
+            for _, video in ipairs(page.data or {}) do
+                local watch = video.links and video.links.watchpage
+                if watch and not seen_watch[watch] then
+                    seen_watch[watch] = true
+                    if ludo.addURL and ludo.addURL(watch) then
+                        queued = queued + 1
+                    end
+                end
+            end
+            next_url = page.links and page.links.next
+        end
+    end
+
+    if queued > 0 then
+        ludo.logSuccess("Vidio: queued " .. queued .. " videos from premier series " .. display_id)
+    else
+        ludo.logError("Vidio: no videos found in premier series " .. display_id)
+    end
+end
+
 function plugin.process(url)
+    -- Premier series playlist.
+    local series_id = url:match("vidio%.com/premier/(%d+)/")
+    if series_id then return process_premier_series(url, series_id) end
+
     -- Extract video ID and display ID
     local video_id = url:match("vidio%.com/[^/]+/(%d+)")
     local display_id = url:match("vidio%.com/[^/]+/%d+%-(.+)")

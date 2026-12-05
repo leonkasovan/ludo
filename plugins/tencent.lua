@@ -139,10 +139,99 @@ function plugin.validate(url)
     if url:match("^https?://v%.qq%.com/x/cover/") then return true end
     if url:match("^https?://wetv%.vip/.*/play/") then return true end
     if url:match("^https?://[^/]+%.wetv%.vip/.*/play/") then return true end
+    -- Bare series playlist: wetv.vip/play/<SID> (no language prefix).
+    if url:match("^https?://[^/]*wetv%.vip/play/") then return true end
     return false
 end
 
+-- Detect a series (playlist) URL rather than a single episode.
+-- Returns kind ("vqq"|"wetv") and the series id, or nil.
+local function detect_series(url)
+    local path = url:match("^https?://[^?#]+") or url
+    if path:match("wetv%.vip") then
+        local rest = path:match("play/(.+)$")
+        if rest and not rest:find("/") then
+            local sid = rest:match("^([%w]+)")
+            if sid then return "wetv", sid end
+        end
+        return nil
+    end
+    -- v.qq.com/x/cover/<SID>.html has no trailing /<video_id> segment.
+    local sid, tail = path:match("x/cover/([%w]+)(.*)$")
+    if sid and tail:match("^%.html/?$") then return "vqq", sid end
+    return nil
+end
+
+-- Series page: expand to every episode and queue through the URL pipeline.
+-- Ported from VQQSeriesIE / WeTvSeriesIE.
+local function process_series(kind, series_id, url)
+    ludo.logInfo("Tencent: series " .. series_id .. " (" .. kind .. ")")
+
+    local body, status = http.get(url, {
+        user_agent = UA, timeout = TIMEOUT,
+        headers = { Referer = "https://" .. (kind == "wetv" and "wetv.vip" or "v.qq.com") .. "/" },
+    })
+    if status ~= 200 then
+        ludo.logError("Tencent: failed to fetch series page (HTTP " .. tostring(status) .. ")")
+        return
+    end
+
+    local origin = url:match("^(https?://[^/]+)") or ""
+    local paths, seen = {}, {}
+
+    local function add_path(p)
+        if type(p) ~= "string" or p == "" then return end
+        if not p:match("^https?://") then
+            p = origin .. (p:sub(1, 1) == "/" and "" or "/") .. p
+        end
+        if not seen[p] then
+            seen[p] = true
+            table.insert(paths, p)
+        end
+    end
+
+    if kind == "vqq" then
+        -- Episode tiles carry their video id in data-vid.
+        for vid in body:gmatch('<div[^>]+data%-vid="([^"]+)"[^>]+class="[^"]*episode%-item%-rect%-%-number')
+        do
+            add_path("/x/cover/" .. series_id .. "/" .. vid .. ".html")
+        end
+    else
+        for href in body:gmatch('<a[^>]+class="play%-video__link"[^>]+href="([^"]+)"') do
+            add_path(href)
+        end
+        -- Fallback: plain /play/<SID>/<VID> references.
+        if #paths == 0 then
+            for vid in body:gmatch('"/play/' .. series_id .. '/([%w]+)"') do
+                add_path("/play/" .. series_id .. "/" .. vid)
+            end
+        end
+    end
+
+    if #paths == 0 then
+        ludo.logError("Tencent: no episodes found in series " .. series_id
+            .. " (page layout may have changed)")
+        return
+    end
+
+    ludo.logInfo("Tencent: " .. #paths .. " episodes found, queueing...")
+    local queued = 0
+    for _, p in ipairs(paths) do
+        if ludo.addURL and ludo.addURL(p) then queued = queued + 1 end
+    end
+    if queued > 0 then
+        ludo.logSuccess("Tencent: queued " .. queued .. "/" .. #paths
+            .. " episodes from series " .. series_id)
+    else
+        ludo.logError("Tencent: could not queue episodes from series " .. series_id)
+    end
+end
+
 function plugin.process(url)
+    -- Series playlists first: they have no video id of their own.
+    local series_kind, series_sid = detect_series(url)
+    if series_kind then return process_series(series_kind, series_sid, url) end
+
     -- Determine platform from URL
     local is_wetv = url:match("wetv%.vip") ~= nil
 

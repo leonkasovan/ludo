@@ -31,11 +31,11 @@ local CACHE_LIMIT = 256 * 1024
 local cache = {}   -- array of { url =, body =, headers = }, newest last
 
 local function cache_store(url, body, headers)
-    if not url or type(body) ~= "string" or #body == 0 then return end
+    if not url then return end
     for i, e in ipairs(cache) do
         if e.url == url then table.remove(cache, i) break end
     end
-    if #body > CACHE_LIMIT then return end   -- too big to be useful for search
+    if type(body) ~= "string" or #body == 0 or #body > CACHE_LIMIT then return end
     cache[#cache + 1] = { url = url, body = body, headers = headers or {} }
     while #cache > CACHE_MAX do table.remove(cache, 1) end
 end
@@ -66,8 +66,15 @@ local BINARY_MARKERS = {
     "application/octet-stream", "application/pdf",
 }
 
+local function header_value(headers, name)
+    for k, v in pairs(headers) do
+        if k:lower() == name then return v end
+    end
+    return nil
+end
+
 local function binary_content_type(headers, body)
-    local ct = tostring(headers and headers["Content-Type"] or ""):lower()
+    local ct = tostring(header_value(headers, "content-type") or ""):lower()
     for _, m in ipairs(BINARY_MARKERS) do
         if ct:find(m, 1, true) then return ct end
     end
@@ -113,6 +120,7 @@ function T.register_all(M, opts)
             required = { "url" },
         },
         function(args)
+            if not M.is_http_url(args.url) then return nil, "Only http(s) URLs are supported" end
             local http_opts = { timeout = args.timeout or 15 }
             if args.headers and type(args.headers) == "table" then
                 http_opts.headers = args.headers
@@ -120,21 +128,22 @@ function T.register_all(M, opts)
             local ok, body, status, hdrs = pcall(http.get, args.url, http_opts)
             if not ok then return nil, "HTTP failed: " .. tostring(body) end
             hdrs = hdrs or {}
-            cache_store(args.url, body, hdrs)
-
             local out = { "HTTP " .. tostring(status) }
 
             if not args.raw then
                 local bct = binary_content_type(hdrs, body)
                 if bct then
+                    cache_store(args.url)  -- invalidate any older entry for this URL
                     return string.format(
                         "HTTP %s\nBINARY %s ~%d bytes — not shown. Use ludo_download for media files.",
                         tostring(status), bct, #body)
                 end
             end
 
+            cache_store(args.url, body, hdrs)
+
             -- C layer silently truncates at HTTP_MAX_BODY (8 MB) — surface it.
-            local cl = tonumber(hdrs["Content-Length"])
+            local cl = tonumber(header_value(hdrs, "content-length"))
             if cl and cl >= 8 * 1024 * 1024 and #body < cl then
                 out[#out + 1] = string.format("[body truncated: got %d of %s bytes]", #body, tostring(cl))
             end
@@ -168,6 +177,7 @@ function T.register_all(M, opts)
             required = { "url", "body" },
         },
         function(args)
+            if not M.is_http_url(args.url) then return nil, "Only http(s) URLs are supported" end
             local http_opts = {
                 timeout = args.timeout or 15,
                 headers = { ["Content-Type"] = args.content_type or "application/json" },
@@ -194,6 +204,7 @@ function T.register_all(M, opts)
             required = { "url" },
         },
         function(args)
+            if not M.is_http_url(args.url) then return nil, "Only http(s) URLs are supported" end
             local ok, err, status, hdrs = pcall(http.head, args.url, { timeout = args.timeout or 15 })
             if not ok then return nil, "HEAD failed: " .. tostring(err) end
             hdrs = hdrs or {}
@@ -298,7 +309,7 @@ function T.register_all(M, opts)
     if want.common then
 
     reg("fs_list",
-        "List .lua/.md/.txt files in an allowed directory (plugins/ or tools/Agents/).",
+        "List .lua/.md files in an allowed directory (plugins/ or tools/Agents/).",
         {
             type = "object",
             properties = {
@@ -314,13 +325,13 @@ function T.register_all(M, opts)
             local p = io.popen('dir /b "' .. dir:gsub("/", "\\") .. '" 2>nul')
             if p then
                 for line in p:lines() do
-                    if line:match("%.lua$") or line:match("%.md$") or line:match("%.txt$") then
+                    if M.is_source_path(line) then
                         names[#names + 1] = line
                     end
                 end
                 p:close()
             end
-            if #names == 0 then return dir .. " (no .lua/.md/.txt files or not found)" end
+            if #names == 0 then return dir .. " (no .lua/.md files or not found)" end
             return table.concat(names, "\n")
         end)
 
@@ -337,45 +348,14 @@ function T.register_all(M, opts)
         function(args)
             local path, err = M.resolve_safe_path(args.path)
             if not path then return nil, err end
+            if not M.is_source_path(path) then return nil, "Only .lua and .md source files can be read" end
             local data = M.read_whole(path)
             if not data then return nil, "File not found: " .. path end
             return M.clamp(data)
         end)
 
-    reg("fs_write",
-        "Write/create a Lua plugin file under plugins/ (or tools/Agents/). " ..
-        "Creates parent dirs. Fails if the file exists unless overwrite=true.",
-        {
-            type = "object",
-            properties = {
-                path      = { type = "string",  description = 'Target file path, e.g. "plugins/tumblr.lua"' },
-                content   = { type = "string",  description = "Full file content to write" },
-                overwrite = { type = "boolean", description = "Allow overwriting an existing file (default false)" },
-            },
-            required = { "path", "content" },
-        },
-        function(args)
-            local path, err = M.resolve_safe_path(args.path)
-            if not path then return nil, err end
-            local content = tostring(args.content or "")
-            local existing = M.read_whole(path)
-            if existing and args.overwrite ~= true then
-                return nil, "File already exists (" .. #existing ..
-                            " bytes); pass overwrite=true to replace it"
-            end
-            local dir = path:match("^(.-)[^/]+$") or ""
-            if dir ~= "" then
-                os.execute('mkdir "' .. dir:gsub("/", "\\") .. '" 2>nul')
-            end
-            local f = io.open(path, "wb")
-            if not f then return nil, "Cannot open for writing: " .. path end
-            f:write(content)
-            f:close()
-            return (existing and "Overwrote " or "Wrote ") .. #content .. " bytes to " .. path
-        end)
-
     reg("fs_search",
-        "Search .lua/.md/.txt files under plugins/ or tools/Agents/ for a " ..
+        "Search .lua/.md files under plugins/ or tools/Agents/ for a " ..
         "Lua pattern. Returns path:line: snippet lines (max 30). Cheaper " ..
         "than reading whole files.",
         {
@@ -397,14 +377,15 @@ function T.register_all(M, opts)
             local p = io.popen('dir /b "' .. root:gsub("/", "\\") .. '" 2>nul')
             if not p then return nil, "Cannot list " .. root end
             for line in p:lines() do
-                if line:match("%.lua$") or line:match("%.md$") or line:match("%.txt$") then
+                if M.is_source_path(line) then
                     files[#files + 1] = line
                 end
             end
             p:close()
             local hits = {}
             for _, fname in ipairs(files) do
-                local data = M.read_whole(root .. fname)
+                local path = M.resolve_safe_path(root .. fname)
+                local data = path and M.read_whole(path)
                 if data then
                     local lnum = 0
                     for line in (data .. "\n"):gmatch("(.-)\n") do
@@ -464,11 +445,12 @@ function T.register_all(M, opts)
         },
         function(args)
             local url = tostring(args.url or "")
-            if not url:find("^https?://") then
+            if not M.is_http_url(url) then
                 return nil, "Only http(s) URLs are supported"
             end
             local ok, res = pcall(ludo.addURL, url)
             if not ok then return nil, "addURL failed: " .. tostring(res) end
+            if not res then return nil, "URL queue is full or shutting down" end
             return "Queued for the plugin pipeline — check ludo_status / the Downloads tab."
         end)
 
@@ -487,7 +469,7 @@ function T.register_all(M, opts)
         },
         function(args)
             local url = tostring(args.url or "")
-            if not url:find("^https?://") then
+            if not M.is_http_url(url) then
                 return nil, "Only http(s) URLs are supported"
             end
             local headers = nil

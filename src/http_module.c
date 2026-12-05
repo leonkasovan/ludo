@@ -1373,8 +1373,12 @@ static int lua_http_post_async(lua_State *L) {
     if (!async_http_queue_push(&task)) {
         async_http_task_clear(&task);
         luaL_unref(L, LUA_REGISTRYINDEX, cb_ref);
+        lua_pushboolean(L, 0);
+        lua_pushliteral(L, "HTTP async queue is full or shutting down");
+        return 2;
     }
-    return 0;
+    lua_pushboolean(L, 1);
+    return 1;
 }
 
 #else /* BUILD_CONSOLE */

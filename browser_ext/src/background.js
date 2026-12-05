@@ -330,7 +330,11 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
             userAgent: item.userAgent || '',
             httpReferer: documentUrl,
             documentUrl: documentUrl,
-            httpCookies: cookie
+            httpCookies: cookie,
+            /* Takeover: this copy is cancelled once Ludo acknowledges, so the
+             * URL must go straight to a download, never to a plugin that only
+             * queues the page. */
+            catched: true
         });
 
         /* Only an explicit result "1" counts as acceptance. Anything else —

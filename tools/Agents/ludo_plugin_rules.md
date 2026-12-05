@@ -11,7 +11,8 @@ local plugin = {}
 
 function plugin.validate(url)
     -- return true if this plugin handles the URL (first match wins)
-    return url:match("https?://([^/]*%.)?example%.com/") ~= nil
+    return url:match("^https?://example%.com/") ~= nil
+        or url:match("^https?://www%.example%.com/") ~= nil
 end
 
 function plugin.process(url)
@@ -71,5 +72,6 @@ return plugin
 
 - Emit **one complete `.lua` file** with no markdown fences when asked for
   plugin code, or fenced with ```lua when embedded in an explanation.
+- Return generated plugins for the user to review and save; do not install them automatically.
 - Test logic mentally against the Lua pattern rules above before emitting;
   the most common failure is regex syntax leaking into Lua patterns.

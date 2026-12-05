@@ -428,6 +428,67 @@ int lua_engine_process_url_l(lua_State *L, const char *url) {
     return handled;
 }
 
+/* True when `path`'s file name is generic.lua — the catch-all fallback
+   plugin. It matches any direct-media URL, so it must not be used to decide
+   whether a browser-supplied download belongs to a site extractor. */
+static int is_generic_fallback_plugin(const char *path) {
+    const char *base = path;
+
+    if (!path) return 0;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    return strcmp(base, "generic.lua") == 0;
+}
+
+/*
+ * Does any site plugin claim `url`?
+ *
+ * Only plugin.validate() is consulted; process() is never called, so this is
+ * side-effect free. The generic fallback plugin is skipped (see above) and
+ * validate errors are treated as "no match" without logging, because this is
+ * called for every URL the browser extension forwards.
+ *
+ * Returns 1 if a site plugin matches, 0 otherwise.
+ */
+int lua_engine_url_matches_plugin_l(lua_State *L, const char *url) {
+    PluginEntry plugins[MAX_PLUGINS];
+    int count;
+
+    if (!L || !url || url[0] == '\0') return 0;
+
+    ludo_module_set_current_source_url(L, NULL);
+    lua_settop(L, 0);
+
+    ludo_mutex_lock(&g_engine.mutex);
+    count = g_engine.count;
+    memcpy(plugins, g_engine.plugins, (size_t)count * sizeof(PluginEntry));
+    ludo_mutex_unlock(&g_engine.mutex);
+
+    for (int i = 0; i < count; i++) {
+        int matches;
+
+        lua_settop(L, 0); /* isolate each plugin */
+
+        if (is_generic_fallback_plugin(plugins[i].path)) continue;
+        if (!load_plugin_file(L, plugins[i].path)) continue;
+
+        lua_getfield(L, -1, "validate");
+        if (!lua_isfunction(L, -1)) continue;
+
+        lua_pushstring(L, url);
+        if (lua_pcall(L, 1, 1, 0) != LUA_OK) continue;
+
+        matches = lua_toboolean(L, -1);
+        lua_settop(L, 0);
+
+        if (matches) return 1;
+    }
+
+    lua_settop(L, 0);
+    return 0;
+}
+
 int lua_engine_process_url(const char *url) {
     lua_State *L = lua_engine_create_state();
     if (!L) {

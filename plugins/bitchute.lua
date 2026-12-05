@@ -72,12 +72,9 @@ end
 
 function plugin.validate(url)
     if type(url) ~= "string" then return false end
-    if url:match("^https?://bitchute%.com/video/") then return true end
-    if url:match("^https?://www%.bitchute%.com/video/") then return true end
-    if url:match("^https?://old%.bitchute%.com/video/") then return true end
-    if url:match("^https?://bitchute%.com/embed/") then return true end
-    if url:match("^https?://www%.bitchute%.com/embed/") then return true end
-    if url:match("^https?://old%.bitchute%.com/embed/") then return true end
+    if url:match("^https?://[^/]*bitchute%.com/video/") then return true end
+    if url:match("^https?://[^/]*bitchute%.com/embed/") then return true end
+    if url:match("^https?://[^/]*bitchute%.com/torrent/[^/?#]+") then return true end
     return false
 end
 

@@ -130,6 +130,10 @@ function showWindow() {
     return send('window', { window: { action: 'show', needWait: '0' } }, 15000);
 }
 
+/* options.catched === true marks a takeover: Ludo is about to cancel the
+ * browser's own copy, so the URL must be fetched directly. Routing it through
+ * a plugin would queue only a page URL, and if plugin extraction then failed
+ * both copies would be gone. The host maps this flag to the direct path. */
 function createDownloads(urls, options) {
     const opt = options || {};
     const downloads = urls.map((url) => {
@@ -145,7 +149,10 @@ function createDownloads(urls, options) {
     });
 
     return send('create_downloads', {
-        create_downloads: { downloads, catchedDownloads: '0' }
+        create_downloads: {
+            downloads,
+            catchedDownloads: opt.catched === true ? '1' : '0'
+        }
     }, 30000);
 }
 

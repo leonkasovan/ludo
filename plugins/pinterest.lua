@@ -41,20 +41,14 @@ function plugin.validate(url)
         sub = sub:gsub("%.$", "")
         if sub ~= "www" and (sub:match("[^a-z]") or #sub > 2) then return false end
     end
-    -- Check path: /pin/NUM or /USER/BOARD
-    if url:match("/pin/%d+") then return true end
-    local path = url:match("^https?://[^/]+/(.+)$")
-    if path then
-        path = path:gsub("/+$", "")
-        if path:match("^[^/]+/[^/]+$") then return true end
-    end
-    return false
+    -- Only pin URLs are downloadable. PinterestCollectionIE (boards) is not
+    -- ported, so board URLs are rejected rather than failing in process().
+    return url:match("/pin/%d+") ~= nil
 end
 
 function plugin.process(url)
     -- Extract pin ID
     local video_id = url:match("pin/(%d+)")
-        or url:match("pintrest%.[a-z%.]+/([^/]+)/[^/]+$")
     if not video_id then
         ludo.logError("Pinterest: could not extract pin ID")
         return

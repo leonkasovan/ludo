@@ -2,9 +2,12 @@
 
 #include "../download_manager.h"
 #include "../gui.h"
+#include "../lua_engine.h"
 #include "../thread_queue.h"
 #include "ipc_abstraction.h"
 #include "../../third_party/cJSON/cJSON.h"
+
+#include <lua.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,7 +94,9 @@ static int host_matches_suffix(const char *host, const char *suffix) {
     return host_len == suffix_len || host[host_len - suffix_len - 1] == '.';
 }
 
-static int url_is_plugin_video_host(const char *url) {
+/* Legacy video-hosting whitelist, kept only as a fallback for when no Lua
+   state is available to run the plugin probe. */
+static int url_is_known_video_host(const char *url) {
     static const char *const hosts[] = {
         "facebook.com",
         "fb.watch",
@@ -110,6 +115,20 @@ static int url_is_plugin_video_host(const char *url) {
             return 1;
     }
     return 0;
+}
+
+/* Should this browser-supplied URL go through the Lua plugin worker instead of
+   being fetched directly?
+
+   The plugin registry decides: any site plugin whose validate() claims the URL
+   is authoritative, so new plugins work from the browser without touching C.
+   generic.lua is excluded by lua_engine_url_matches_plugin_l(), which keeps
+   ordinary file downloads on the direct path where the extension's Referer,
+   Cookie and User-Agent headers still apply. */
+static int url_should_route_to_plugin(lua_State *L, const char *url) {
+    if (!url || url[0] == '\0') return 0;
+    if (L) return lua_engine_url_matches_plugin_l(L, url);
+    return url_is_known_video_host(url);
 }
 
 static int route_url_to_plugin_worker(const char *url, const char *reason) {
@@ -190,6 +209,7 @@ static cJSON *cjson_get_array(cJSON *obj, const char *key) {
 }
 
 static int handle_create_downloads(const char *id, cJSON *create_downloads,
+                                   lua_State *L,
                                    char *response, size_t response_sz) {
     cJSON *downloads_array;
     int success_count = 0;
@@ -245,7 +265,7 @@ static int handle_create_downloads(const char *id, cJSON *create_downloads,
         cjson_get_string_into(download_obj, "httpPostData",
                               post_data, sizeof(post_data));
 
-        should_route_plugin = !catched_downloads && url_is_plugin_video_host(url);
+        should_route_plugin = !catched_downloads && url_should_route_to_plugin(L, url);
 
         if (should_route_plugin) {
             added = route_url_to_plugin_worker(url, "video/page URL");
@@ -273,6 +293,7 @@ static int handle_create_downloads(const char *id, cJSON *create_downloads,
 }
 
 static int handle_video_sniffer(const char *id, cJSON *video_sniffer,
+                                lua_State *L,
                                 char *response, size_t response_sz) {
     char name[128] = {0};
     char web_page_url[4096] = {0};
@@ -293,7 +314,7 @@ static int handle_video_sniffer(const char *id, cJSON *video_sniffer,
                               web_page_url, sizeof(web_page_url));
     }
 
-    supported = url_is_plugin_video_host(web_page_url);
+    supported = url_should_route_to_plugin(L, web_page_url);
 
     if (strcmp(name, "CreateVideoDownloadFromUrl") == 0 && supported) {
         route_url_to_plugin_worker(web_page_url, "video page");
@@ -310,7 +331,8 @@ static int handle_video_sniffer(const char *id, cJSON *video_sniffer,
     return 1;
 }
 
-static int handle_native_message(const char *json, char *response, size_t response_sz) {
+static int handle_native_message(const char *json, lua_State *L,
+                                 char *response, size_t response_sz) {
     char id[64] = {0};
     char type[128] = {0};
     cJSON *root = NULL;
@@ -348,7 +370,7 @@ static int handle_native_message(const char *json, char *response, size_t respon
             return 1;
         }
         {
-            int rc = handle_create_downloads(id, span, response, response_sz);
+            int rc = handle_create_downloads(id, span, L, response, response_sz);
             cJSON_Delete(root);
             return rc;
         }
@@ -364,7 +386,7 @@ static int handle_native_message(const char *json, char *response, size_t respon
             return 1;
         }
         {
-            int rc = handle_video_sniffer(id, span, response, response_sz);
+            int rc = handle_video_sniffer(id, span, L, response, response_sz);
             cJSON_Delete(root);
             return rc;
         }
@@ -381,6 +403,15 @@ static int recv_native_message(ipc_handle_t handle, uint8_t **out_data, uint32_t
 }
 
 static void handle_client(ipc_handle_t handle) {
+    /* One Lua state per client connection. It belongs to this thread only and
+       is never shared: the plugin registry is mutex-protected, but a Lua VM is
+       not. A failure to create it is not fatal — the legacy host whitelist
+       still routes the well-known video sites. */
+    lua_State *L = lua_engine_create_state();
+
+    if (!L)
+        gui_log(LOG_WARNING, "Native messaging: no Lua state; plugin routing limited to the built-in host list.");
+
     while (!g_native_server.stop_requested) {
         uint8_t *msg_data = NULL;
         uint32_t msg_len = 0;
@@ -394,12 +425,14 @@ static void handle_client(ipc_handle_t handle) {
         }
 
         response[0] = '\0';
-        if (handle_native_message((const char *)msg_data, response, sizeof(response)) &&
+        if (handle_native_message((const char *)msg_data, L, response, sizeof(response)) &&
             response[0] != '\0') {
             ipc_send(handle, (const uint8_t *)response, (uint32_t)strlen(response));
         }
         free(msg_data);
     }
+
+    if (L) lua_engine_close_state(L);
 }
 
 #ifdef _WIN32

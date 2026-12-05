@@ -4,8 +4,28 @@ local plugin = {
 	creator = "Dhani Novan"
 }
 
+-- Extract the Google Drive file id from any supported URL shape.
+-- Mirrors yt-dlp GoogleDriveIE._VALID_URL.
+local function extract_file_id(url)
+	local host = (url:match("^https?://([^/]+)/") or ""):lower()
+	if host == "video.google.com" then
+		return url:match("[?&]docid=([%w_-]+)")
+	end
+	return url:match("/file/d/([%w_-]+)")
+		or url:match("[?&]id=([%w_-]+)")
+end
+
 function plugin.validate(url)
-	return url:match("https://drive%.google%.com/file/d/([%w_-]+)")
+	if type(url) ~= "string" then return false end
+	local host = (url:match("^https?://([^/]+)/") or ""):lower()
+	if host == "video.google.com" then
+		return url:match("[?&]docid=([%w_-]+)") ~= nil
+	end
+	if host ~= "drive.google.com" and host ~= "docs.google.com"
+		and host ~= "drive.usercontent.google.com" then
+		return false
+	end
+	return extract_file_id(url) ~= nil
 end
 
 function plugin.process(url)
@@ -13,7 +33,7 @@ function plugin.process(url)
 	local id, status, headers
 	
 	-- Step 1: Extract the file ID from the URL
-	local file_id = url:match("/d/([%w_-]+)")
+	local file_id = extract_file_id(url)
 	
 	if file_id == nil then
 		ludo.logError("Invalid response URL. Can't find google file id") 

@@ -235,9 +235,10 @@ end
 
 function plugin.validate(url)
     if type(url) ~= "string" then return false end
-    -- Standard video page: @user/video/ID or embed/ID
-    if url:match("https?://www%.tiktok%.com/@[^/]+/video/%d+") then return true end
-    if url:match("https?://www%.tiktok%.com/embed/%d+") then return true end
+    -- Direct video, share redirect and embed URLs (mirrors yt-dlp TikTokIE)
+    if url:match("https?://www%.tiktokv?%.com/@[^/]+/video/%d+") then return true end
+    if url:match("https?://www%.tiktokv?%.com/share/video/%d+") then return true end
+    if url:match("https?://www%.tiktokv?%.com/embed/%d+") then return true end
     return false
 end
 

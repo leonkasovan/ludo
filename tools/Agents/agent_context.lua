@@ -82,6 +82,7 @@ function M.manual_section(n)
     if section_cache[n] ~= nil then return section_cache[n] end
     local doc = manual()
     if doc == "" then section_cache[n] = nil; return nil end
+    doc = "\n" .. doc  -- let the same pattern match a heading at byte one
     local start_pat = "\n## " .. tostring(n) .. "%. "
     local s = doc:find(start_pat)
     if not s then section_cache[n] = nil; return nil end

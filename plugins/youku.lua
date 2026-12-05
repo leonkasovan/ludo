@@ -41,10 +41,208 @@ function plugin.validate(url)
     if url:match("^https?://play%.tudou%.com/v_show/id_") then return true end
     if url:match("^https?://video%.tudou%.com/v/") then return true end
     if url:match("^youku:[A-Za-z0-9]+") then return true end
+    -- Show playlist (YoukuShowIE).
+    if url:match("^https?://list%.youku%.com/show/id_[%w]+%.html") then return true end
     return false
 end
 
+-- Read one field out of the `PageConfig` JavaScript object literal.
+--
+-- PageConfig is JS, not JSON: keys may be bare and values may be quoted or a
+-- bare number ({showid: 12345}). Strict json.decode rejects all of that, which
+-- previously left the URL slug in place as the show id.
+--
+-- The key is anchored so `other_showid` cannot satisfy a lookup for `showid`.
+local function page_config_field(src, field)
+    local ok, parsed = pcall(json.decode, src)
+    if ok and type(parsed) == "table" and parsed[field] ~= nil then
+        return tostring(parsed[field])
+    end
+
+    -- Key must start at a boundary (start of string, or after { or ,) and be
+    -- either bare or quoted, followed by ':'. The value may be a quoted string
+    -- or a bare number.
+    local key_body = "[\"']?" .. field .. "[\"']?%s*:"
+    local s, e = src:find("[{,]%s*" .. key_body)
+    local value_start
+    if s then
+        value_start = e
+    else
+        local e2 = src:find("^%s*" .. key_body)
+        if e2 then value_start = e2 end
+    end
+    if not value_start then return nil end
+
+    local rest = src:sub(value_start + 1)
+    local v = rest:match('^%s*"([^"]*)"')
+        or rest:match("^%s*'([^']*)'")
+        or rest:match("^%s*(%d+)")
+    if v and v ~= "" then return v end
+    return nil
+end
+
+
+local function process_show(url)
+    local show_id = url:match("list%.youku%.com/show/id_([%w]+)%.html")
+    if not show_id then
+        ludo.logError("Youku: could not extract show id from " .. url)
+        return
+    end
+    ludo.logInfo("Youku: show playlist " .. show_id)
+
+    local body, status = http.get(url, {
+        user_agent = UA, timeout = TIMEOUT,
+        headers = { Referer = "https://www.youku.com/" },
+    })
+    if status ~= 200 then
+        ludo.logError("Youku: failed to fetch show page (HTTP " .. tostring(status) .. ")")
+        return
+    end
+
+    -- PageConfig carries the canonical showid used by the module endpoints.
+    -- The URL slug is only a fallback: without the canonical id the listing
+    -- endpoints can resolve a different (or missing) show.
+    local config_json = body:match("var%s+PageConfig%s*=%s*({.-});")
+    local showid = show_id
+    if config_json then
+        local canonical = page_config_field(config_json, "showid")
+        if canonical then
+            showid = canonical
+        else
+            ludo.logInfo("Youku: PageConfig has no showid, falling back to the URL slug")
+        end
+    end
+
+    local base = "https://list.youku.com"
+    local paths, seen = {}, {}
+
+    -- Inner HTML of the first <tag> element with the exact class token, using
+    -- balanced-tag matching so nested elements of the same kind do not end the
+    -- scan early. Returns nil when no such element exists.
+    local function element_by_class(html, tag, cls)
+        local open_end
+        local pos = 1
+        while true do
+            local _, tag_end, attrs = html:find("<" .. tag .. "(%s[^>]*)>", pos)
+            if not tag_end then return nil end
+            local _, classes = attrs:match("%sclass%s*=%s*([\"'])(.-)%1")
+            if classes then
+                for token in classes:gmatch("%S+") do
+                    if token == cls then
+                        open_end = tag_end
+                        break
+                    end
+                end
+            end
+            if open_end then break end
+            pos = tag_end + 1
+        end
+
+        local start = open_end + 1
+        local depth = 1
+        pos = start
+        while true do
+            local next_open = html:find("<" .. tag, pos, true)
+            local next_close = html:find("</" .. tag, pos, true)
+            if not next_close then return nil end
+            if next_open and next_open < next_close then
+                -- Only a real tag boundary counts (<div>, <div …, not <divx).
+                local boundary = html:sub(next_open + #tag + 1, next_open + #tag + 1)
+                if boundary == ">" or boundary == "/" or boundary:match("%s") then
+                    depth = depth + 1
+                end
+                pos = next_open + #tag + 1
+            else
+                depth = depth - 1
+                if depth == 0 then return html:sub(start, next_close - 1) end
+                pos = next_close + #tag + 2
+            end
+        end
+    end
+
+    -- Collect episode links from a listing fragment.
+    --
+    -- The listing page is a full HTML document: navigation, headers and
+    -- adverts all carry <a href> too. Only the episode grid is meaningful, so
+    -- the scan is scoped to its container (p-drama-grid or p-drama-half-row),
+    -- matching YoukuShowIE._extract_entries.
+    local function add_links(html)
+        if type(html) ~= "string" then return end
+
+        local grid = element_by_class(html, "div", "p-drama-grid")
+            or element_by_class(html, "div", "p-drama-half-row")
+        if not grid then
+            ludo.logInfo("Youku: no episode grid in this listing page")
+            return
+        end
+
+        for href in grid:gmatch('<a[^>]+href="([^"]+)"') do
+            -- Navigation anchors inside the grid (#, javascript:) are not files.
+            if href ~= "" and href:sub(1, 1) ~= "#"
+                and not href:match("^javascript:") then
+                if not seen[href] then
+                    seen[href] = true
+                    table.insert(paths, href)
+                end
+            end
+        end
+    end
+
+    -- Fetch one JSONP listing page and return its `html` field, or nil.
+    local function fetch_listing(endpoint, query)
+        local api = base .. endpoint .. "?id=" .. http.url_encode(showid) .. "&" .. query
+            .. "&callback=cb"
+        local page, st = http.get(api, {
+            user_agent = UA, timeout = TIMEOUT,
+            headers = { Referer = url },
+        })
+        if st ~= 200 then return nil, "HTTP " .. tostring(st) end
+        -- Strip the JSONP wrapper: cb({...});
+        local payload = page:match("^%s*cb%((.*)%)%s*;?%s*$")
+        if not payload then return nil, "not JSONP" end
+        local ok, data = pcall(json.decode, payload)
+        if not ok then return nil, "JSON decode failed" end
+        return data and data.html, nil
+    end
+
+    local first_page, err = fetch_listing("/show/module", "tab=showInfo")
+    if not first_page then
+        ludo.logError("Youku: failed to fetch episode list: " .. tostring(err))
+        return
+    end
+    add_links(first_page)
+
+    -- The first reload id duplicates the initial page; skip it.
+    local first_reload = first_page:match('<div[^>]+id="(reload_%d+)')
+    for reload_id in first_page:gmatch('<li[^>]+data%-id="([^"]+)">') do
+        if reload_id ~= first_reload then
+            local page_html = select(1, fetch_listing("/show/episode", "stage=" .. http.url_encode(reload_id)))
+            add_links(page_html)
+        end
+    end
+
+    if #paths == 0 then
+        ludo.logError("Youku: no episodes found in show " .. show_id)
+        return
+    end
+
+    ludo.logInfo("Youku: " .. #paths .. " episodes found, queueing...")
+    local queued = 0
+    for _, href in ipairs(paths) do
+        local target = href
+        if target:sub(1, 2) == "//" then target = "https:" .. target end
+        if ludo.addURL and ludo.addURL(target) then queued = queued + 1 end
+    end
+    if queued > 0 then
+        ludo.logSuccess("Youku: queued " .. queued .. "/" .. #paths .. " episodes from show " .. show_id)
+    else
+        ludo.logError("Youku: could not queue episodes from show " .. show_id)
+    end
+end
+
 function plugin.process(url)
+    if url:match("list%.youku%.com/show/id_") then return process_show(url) end
+
     -- Extract video ID
     local video_id = url:match("id_([A-Za-z0-9]+)")
         or url:match("sid/([A-Za-z0-9]+)")

@@ -49,6 +49,17 @@ int lua_engine_process_url(const char *url);
  */
 int lua_engine_process_url_l(lua_State *L, const char *url);
 
+/*
+ * Does any site plugin claim `url`? Calls plugin.validate() only — never
+ * process() — so it has no side effects. The generic.lua fallback is ignored,
+ * since it matches any direct-media URL and would otherwise claim every
+ * browser download.
+ *
+ * Must be called from a worker (non-GUI) thread with a caller-owned state.
+ * Returns 1 if a site plugin matches, 0 otherwise.
+ */
+int lua_engine_url_matches_plugin_l(lua_State *L, const char *url);
+
 /* Create a fresh Lua state pre-loaded with http, ludo, zip, aes modules. */
 lua_State *lua_engine_create_state(void);
 /* Destroy a Lua state created by lua_engine_create_state. */

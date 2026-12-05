@@ -49,7 +49,7 @@ Your tools:
 - http_head: response status + type/length without the body. Use before fetching big files.
 - http_get: fetch TEXT (HTML/JSON/XML) only; bodies are cached.
 - body_search / body_slice: search or page through cached http_get bodies instead of re-fetching.
-- http_post, http_base64, fs_list/fs_read/fs_write/fs_search, ludo_log: general helpers.
+- http_post, http_base64, fs_list/fs_read/fs_search, ludo_log: general helpers.
 
 Workflow:
 1. Page URL -> ludo_process_url. Do not scrape pages yourself when a plugin can do it.
@@ -129,7 +129,7 @@ local function set_busy(b, why)
     if b then
         chat_status:SetText(why or "Waiting for response…")
     else
-        chat_status:SetText("Idle.")
+        chat_status:SetText(why or "Idle.")
     end
 end
 
@@ -292,7 +292,9 @@ local function run_smoke(name, prompt)
         opts.system = "Respond ONLY with valid JSON, no markdown fences, no commentary."
     end
 
-    agent.ask_async(prompt, opts, function(resp, err)
+    opts.enable_tools = false
+    local ok, dispatch_err = pcall(agent.ask_async, prompt, opts, function(resp, err)
+        smoke_pending = false
         if not resp then
             smoke_status:SetText(name .. ": FAILED — " .. tostring(err))
             smoke_area:Append(tostring(err) .. "\n")
@@ -307,6 +309,10 @@ local function run_smoke(name, prompt)
             smoke_area:Append("\n--- reasoning ---\n" .. resp.reasoning)
         end
     end)
+    if not ok then
+        smoke_pending = false
+        smoke_status:SetText(name .. ": FAILED — " .. tostring(dispatch_err))
+    end
 end
 
 t1_btn:OnClicked(function() run_smoke("Ping", "Reply with exactly the word: pong") end, nil)
@@ -338,21 +344,17 @@ local function send_prompt()
     end)
     opts.system = sys_entry:Text()
 
-    req_area:SetText(agent.build_body(history, opts))
-    raw_status:SetText("request in flight…")
-
     -- Asynchronous: keeps the window (and the WebView) responsive while
     -- the request is in flight. The callback runs on the UI thread.
-    local ok = pcall(agent.chat_async, history, opts, function(resp, err)
+    local function completed(resp, err)
         if not resp then
             resp_area:SetText(tostring(err))
             raw_status:SetText("failed")
             chat_log("[error] " .. tostring(err))
             rich_msg("system", "Error: " .. tostring(err))
-            chat_status:SetText("Error — see transcript.")
             -- roll back so the failed turn can be retried
             table.remove(history)
-            set_busy(false)
+            set_busy(false, "Error — see transcript.")
             return
         end
 
@@ -371,19 +373,23 @@ local function send_prompt()
                 tostring(resp.usage.total_tokens),
                 think and (" (thinking=" .. tostring(think) .. ")") or ""))
         end
-        chat_status:SetText(string.format("Done (finish=%s).", tostring(resp.finish_reason)))
-        set_busy(false)
+        set_busy(false, string.format("Done (finish=%s).", tostring(resp.finish_reason)))
+    end
+    local ok, err = pcall(function()
+        req_area:SetText(agent.build_body(history, opts))
+        raw_status:SetText("request in flight…")
+        agent.chat_async(history, opts, completed)
     end)
     if not ok then
-        -- chat_async itself threw (e.g. build_body error)
-        chat_status:SetText("Error sending request.")
-        set_busy(false)
+        -- Request preparation or dispatch failed before the callback ran.
+        completed(nil, err)
     end
 end
 
 send_btn:OnClicked(send_prompt, nil)
 
 clear_btn:OnClicked(function()
+    if busy then return end
     history = {}
     transcript:SetText("")
     if shell then webview:Eval("clearContent();") end
