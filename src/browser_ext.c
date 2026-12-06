@@ -1,5 +1,6 @@
 #include "browser_ext.h"
 #include "platform_utils.h"
+#include "../third_party/cJSON/cJSON.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,22 +23,26 @@
  * first 128 bits of SHA-256 over the DER-encoded public key, hex mapped onto
  * a..p. Changing that key changes the id, so both must be updated together. */
 #define LUDO_EXT_ID "jidabadbdocbfjnlneanlmlebkapnocn"
+#define LUDO_FIREFOX_ID "ludo@leonkasovan.github.io"
+#define LUDO_FIREFOX_MANIFEST LUDO_HOST_NAME ".firefox.json"
 
 #ifdef _WIN32
 
-/* One entry per supported Chromium browser.
+/* One entry per supported browser.
  *
  * profile_root  — HKCU key the browser creates once it runs
  * legacy_root   — vendor updater key: present even if never launched
  *                 ("HKLM:" prefix means HKEY_LOCAL_MACHINE)
  * exe_paths     — environment-expanded candidates, first hit wins
- * reg_key       — HKCU NativeMessagingHosts key Chrome reads */
+ * reg_key       — HKCU NativeMessagingHosts key the browser reads
+ * firefox       — use the Gecko host manifest instead of the Chromium one */
 typedef struct {
     const char *label;
     const char *profile_root;
     const char *legacy_root;
     const char *exe_paths[4];
     const char *reg_key;
+    int firefox;
 } browser_probe_t;
 
 static const browser_probe_t k_probes[] = {
@@ -100,6 +105,19 @@ static const browser_probe_t k_probes[] = {
             NULL
         },
         "Software\\Opera Software\\NativeMessagingHosts\\" LUDO_HOST_NAME
+    },
+    {
+        "Firefox / Firefox ESR",
+        "Software\\Mozilla\\Firefox",
+        "HKLM:Software\\Mozilla\\Mozilla Firefox",
+        {
+            "%ProgramFiles%\\Mozilla Firefox\\firefox.exe",
+            "%ProgramFiles(x86)%\\Mozilla Firefox\\firefox.exe",
+            "%LOCALAPPDATA%\\Mozilla Firefox\\firefox.exe",
+            NULL
+        },
+        "Software\\Mozilla\\NativeMessagingHosts\\" LUDO_HOST_NAME,
+        1
     }
 };
 
@@ -181,27 +199,28 @@ static int probe_browser_installed(const browser_probe_t *probe) {
 }
 
 static int app_dir(char *out, size_t out_sz) {
-    char module_path[1024];
-    char *slash;
-    DWORD len = GetModuleFileNameA(NULL, module_path, (DWORD)sizeof(module_path));
+    wchar_t module_path[1024];
+    wchar_t *slash;
+    DWORD cap = (DWORD)(sizeof(module_path) / sizeof(module_path[0]));
+    DWORD len = GetModuleFileNameW(NULL, module_path, cap);
 
-    if (len == 0 || len >= sizeof(module_path)) return 0;
-    slash = strrchr(module_path, '\\');
+    if (len == 0 || len >= cap) return 0;
+    slash = wcsrchr(module_path, L'\\');
     if (!slash) return 0;
-    *slash = '\0';
-
-    if (strlen(module_path) + 1 > out_sz) return 0;
-    strcpy(out, module_path);
-    return 1;
+    *slash = L'\0';
+    return wide_to_utf8(module_path, out, out_sz);
 }
 
 /* Absolute path of the manifest this installation owns. */
-static void expected_manifest_path(char *out, size_t out_sz) {
+static void expected_manifest_path(int firefox, char *out, size_t out_sz) {
     char dir[1024];
+    int n;
 
     out[0] = '\0';
     if (!app_dir(dir, sizeof(dir))) return;
-    snprintf(out, out_sz, "%s\\" LUDO_MANIFEST, dir);
+    n = snprintf(out, out_sz, "%s\\%s", dir,
+                 firefox ? LUDO_FIREFOX_MANIFEST : LUDO_MANIFEST);
+    if (n < 0 || (size_t)n >= out_sz) out[0] = '\0';
 }
 
 /* ------------------------------------------------------------------ */
@@ -210,47 +229,87 @@ static void expected_manifest_path(char *out, size_t out_sz) {
 
 /*
  * Read the default value of a NativeMessagingHosts key.
- * Returns 1 when a non-empty value was read, 0 when the key or value is absent.
+ * Returns 1 for a non-empty path, 0 if absent, or -1 if unreadable.
  */
 static int read_registry_value(const char *subkey, char *out, size_t out_sz) {
     HKEY key;
     LONG rc;
     DWORD type = 0;
-    DWORD size = 0;
+    wchar_t value[1024];
+    DWORD size = sizeof(value);
 
-    if (!out || out_sz == 0) return 0;
+    if (!out || out_sz == 0) return -1;
     out[0] = '\0';
 
     rc = RegOpenKeyExA(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &key);
-    if (rc != ERROR_SUCCESS) return 0;
+    if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) return 0;
+    if (rc != ERROR_SUCCESS) return -1;
 
-    size = (DWORD)out_sz;
-    rc = RegQueryValueExA(key, NULL, NULL, &type, (LPBYTE)out, &size);
+    rc = RegQueryValueExW(key, NULL, NULL, &type, (LPBYTE)value, &size);
     RegCloseKey(key);
 
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
-        out[0] = '\0';
-        return 0;
-    }
+    if (rc == ERROR_FILE_NOT_FOUND) return 0;
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return -1;
 
-    /* RegQueryValueExA does not guarantee termination when the buffer is
-     * exactly full. */
-    out[out_sz - 1] = '\0';
+    /* Registry strings are not guaranteed to be terminated. */
+    value[size / sizeof(value[0]) < 1024 ? size / sizeof(value[0]) : 1023] = L'\0';
+    if (!wide_to_utf8(value, out, out_sz)) return -1;
     return out[0] != '\0';
 }
 
-/* Does the manifest the registry points at actually describe this install? */
-static int manifest_is_current(const char *manifest_path) {
-    char expected[1024];
+/* Compare Windows paths case-insensitively, including Unicode characters. */
+static int same_path(const char *a, const char *b) {
+    wchar_t *wa = utf8_to_wide_dup(a);
+    wchar_t *wb = utf8_to_wide_dup(b);
+    int equal = wa && wb && CompareStringOrdinal(wa, -1, wb, -1, TRUE) == CSTR_EQUAL;
+    free(wa);
+    free(wb);
+    return equal;
+}
 
-    if (!file_exists_utf8(manifest_path)) return 0;
+static int expected_host_path(char *out, size_t cap) {
+    char dir[1024];
+    int n;
+    if (!app_dir(dir, sizeof(dir))) return 0;
+    n = snprintf(out, cap, "%s\\" LUDO_HOST_EXE, dir);
+    return n > 0 && (size_t)n < cap;
+}
 
-    expected_manifest_path(expected, sizeof(expected));
-    if (!expected[0]) return 1; /* cannot compare — trust an existing file */
+static int json_string_is(const cJSON *item, const char *value) {
+    return cJSON_IsString(item) && strcmp(item->valuestring, value) == 0;
+}
 
-    /* Compare case-insensitively: Windows paths are case-insensitive and the
-     * registry value may come back with different casing after a re-install. */
-    return _stricmp(manifest_path, expected) == 0;
+/* Status checks the host, manifest contents, and the browser-specific ID. */
+static int manifest_is_current(const browser_probe_t *probe, const char *path) {
+    char expected[1024], host[1024], contents[4096];
+    FILE *fp;
+    size_t n;
+    cJSON *root;
+    const cJSON *exe, *allowed;
+    int valid;
+
+    expected_manifest_path(probe->firefox, expected, sizeof(expected));
+    if (!expected[0] || !same_path(path, expected) ||
+        !expected_host_path(host, sizeof(host)) || !file_exists_utf8(host)) return 0;
+    fp = fopen_utf8(path, "rb");
+    if (!fp) return 0;
+    n = fread(contents, 1, sizeof(contents) - 1, fp);
+    valid = feof(fp) && !ferror(fp) && !memchr(contents, '\0', n);
+    fclose(fp);
+    if (!valid) return 0;
+    contents[n] = '\0';
+    root = cJSON_ParseWithOpts(contents, NULL, 1);
+    exe = cJSON_GetObjectItemCaseSensitive(root, "path");
+    allowed = cJSON_GetObjectItemCaseSensitive(root,
+                  probe->firefox ? "allowed_extensions" : "allowed_origins");
+    valid = json_string_is(cJSON_GetObjectItemCaseSensitive(root, "name"), LUDO_HOST_NAME) &&
+            json_string_is(cJSON_GetObjectItemCaseSensitive(root, "type"), "stdio") &&
+            cJSON_IsString(exe) && same_path(exe->valuestring, host) &&
+            cJSON_IsArray(allowed) && cJSON_GetArraySize(allowed) == 1 &&
+            json_string_is(cJSON_GetArrayItem(allowed, 0), probe->firefox ? LUDO_FIREFOX_ID :
+                           "chrome-extension://" LUDO_EXT_ID "/");
+    cJSON_Delete(root);
+    return valid;
 }
 
 typedef enum {
@@ -262,14 +321,15 @@ typedef enum {
 static entry_state_t inspect_entry(const browser_probe_t *probe,
                                    char *path_out, size_t path_sz) {
     char value[1024];
+    int result = read_registry_value(probe->reg_key, value, sizeof(value));
 
-    if (!read_registry_value(probe->reg_key, value, sizeof(value))) {
+    if (result <= 0) {
         if (path_out && path_sz) path_out[0] = '\0';
-        return ENTRY_ABSENT;
+        return result == 0 ? ENTRY_ABSENT : ENTRY_STALE;
     }
 
     if (path_out && path_sz) snprintf(path_out, path_sz, "%s", value);
-    return manifest_is_current(value) ? ENTRY_CURRENT : ENTRY_STALE;
+    return manifest_is_current(probe, value) ? ENTRY_CURRENT : ENTRY_STALE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -291,7 +351,7 @@ static void json_escape_backslashes(const char *src, char *dst, size_t dst_sz) {
 
 /* Write the manifest only when its content would actually change, so a repeated
  * register does not touch mtime for nothing. */
-static int write_host_manifest(const char *dir, char *manifest_path, size_t manifest_sz) {
+static int write_host_manifest(int firefox, char *manifest_path, size_t manifest_sz) {
     char host_exe[1024];
     char host_exe_json[2048];
     char json[3072];
@@ -299,10 +359,9 @@ static int write_host_manifest(const char *dir, char *manifest_path, size_t mani
     FILE *fp;
     size_t len = 0;
 
-    snprintf(host_exe, sizeof(host_exe), "%s\\" LUDO_HOST_EXE, dir);
-    if (!file_exists_utf8(host_exe)) return 0;
-
-    snprintf(manifest_path, manifest_sz, "%s\\" LUDO_MANIFEST, dir);
+    expected_manifest_path(firefox, manifest_path, manifest_sz);
+    if (!manifest_path[0] || !expected_host_path(host_exe, sizeof(host_exe)) ||
+        !file_exists_utf8(host_exe)) return 0;
     json_escape_backslashes(host_exe, host_exe_json, sizeof(host_exe_json));
 
     snprintf(json, sizeof(json),
@@ -311,9 +370,10 @@ static int write_host_manifest(const char *dir, char *manifest_path, size_t mani
              "  \"description\": \"Ludo Download Manager native messaging host\",\n"
              "  \"path\": \"%s\",\n"
              "  \"type\": \"stdio\",\n"
-             "  \"allowed_origins\": [\"chrome-extension://" LUDO_EXT_ID "/\"]\n"
+             "  \"%s\": [\"%s\"]\n"
              "}\n",
-             host_exe_json);
+             host_exe_json, firefox ? "allowed_extensions" : "allowed_origins",
+             firefox ? LUDO_FIREFOX_ID : "chrome-extension://" LUDO_EXT_ID "/");
 
     len = strlen(json);
 
@@ -332,8 +392,7 @@ static int write_host_manifest(const char *dir, char *manifest_path, size_t mani
         fclose(fp);
         return 0;
     }
-    fclose(fp);
-    return 1;
+    return fclose(fp) == 0;
 }
 
 static int register_registry_value(const char *subkey, const char *manifest_path) {
@@ -344,9 +403,11 @@ static int register_registry_value(const char *subkey, const char *manifest_path
                          REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &key, NULL);
     if (rc != ERROR_SUCCESS) return 0;
 
-    rc = RegSetValueExA(key, NULL, 0, REG_SZ,
-                        (const BYTE *)manifest_path,
-                        (DWORD)(strlen(manifest_path) + 1));
+    wchar_t *value = utf8_to_wide_dup(manifest_path);
+    rc = value ? RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)value,
+                                (DWORD)((wcslen(value) + 1) * sizeof(*value)))
+               : ERROR_INVALID_DATA;
+    free(value);
     RegCloseKey(key);
     return rc == ERROR_SUCCESS;
 }
@@ -434,11 +495,10 @@ int browser_ext_status(char *summary, size_t summary_sz) {
 
     if (summary && summary_sz) summary[0] = '\0';
 
-    expected_manifest_path(manifest, sizeof(manifest));
-    if (manifest[0])
-        summary_appendf(summary, summary_sz, "Host manifest: %s", manifest);
-    else
-        summary_append(summary, summary_sz, "Host manifest: (cannot resolve install path)");
+    for (int family = 0; family < 2; family++) {
+        expected_manifest_path(family, manifest, sizeof(manifest));
+        if (manifest[0]) summary_appendf(summary, summary_sz, "Host manifest: %s", manifest);
+    }
     summary_append(summary, summary_sz, "");
 
     for (i = 0; i < PROBE_COUNT; i++) {
@@ -471,7 +531,7 @@ int browser_ext_status(char *summary, size_t summary_sz) {
     if (installed == 0) {
         summary_append(summary, summary_sz,
                        "No supported browser detected.\n"
-                       "Supported: Chrome, Edge, Brave, Vivaldi, Opera.");
+                       "Supported: Chrome, Edge, Brave, Vivaldi, Opera, Firefox/ESR.");
     } else {
         char line[256];
         snprintf(line, sizeof(line), "%d installed, %d registered.", installed, valid);
@@ -482,29 +542,13 @@ int browser_ext_status(char *summary, size_t summary_sz) {
 }
 
 int browser_ext_register(char *summary, size_t summary_sz) {
-    char dir[1024];
-    char manifest[1024];
-    char entry[1024];
+    char manifests[2][1024];
+    int ready[2] = {0, 0};
     int valid = 0;
     int detected = 0;
     int i;
 
     if (summary && summary_sz) summary[0] = '\0';
-
-    if (!app_dir(dir, sizeof(dir))) {
-        summary_append(summary, summary_sz, "Could not resolve the executable directory.");
-        return 0;
-    }
-
-    if (!write_host_manifest(dir, manifest, sizeof(manifest))) {
-        summary_append(summary, summary_sz,
-                       "Could not write the host manifest. Make sure " LUDO_HOST_EXE
-                       " is in the same folder as ludo.exe.");
-        return 0;
-    }
-
-    summary_appendf(summary, summary_sz, "Host manifest: %s", manifest);
-    summary_append(summary, summary_sz, "");
 
     for (i = 0; i < PROBE_COUNT; i++) {
         const browser_probe_t *probe = &k_probes[i];
@@ -516,7 +560,17 @@ int browser_ext_register(char *summary, size_t summary_sz) {
 
         /* Check before writing: an entry that already points at this install is
          * left untouched, so re-running the menu item is a no-op. */
-        state = inspect_entry(probe, entry, sizeof(entry));
+        int family = probe->firefox;
+        if (!ready[family]) {
+            ready[family] = write_host_manifest(family, manifests[family], sizeof(manifests[family])) ? 1 : -1;
+            if (ready[family] > 0)
+                summary_appendf(summary, summary_sz, "Host manifest: %s", manifests[family]);
+        }
+        if (ready[family] < 0) {
+            summary_appendf(summary, summary_sz, "  [fail]    %s (could not write host manifest)", probe->label);
+            continue;
+        }
+        state = inspect_entry(probe, NULL, 0);
 
         if (state == ENTRY_CURRENT) {
             valid++;
@@ -526,7 +580,7 @@ int browser_ext_register(char *summary, size_t summary_sz) {
             continue;
         }
 
-        if (register_registry_value(probe->reg_key, manifest)) {
+        if (register_registry_value(probe->reg_key, manifests[family])) {
             valid++;
             snprintf(label, sizeof(label), "  [added]   %s", probe->label);
         } else {
@@ -539,7 +593,7 @@ int browser_ext_register(char *summary, size_t summary_sz) {
     if (detected == 0) {
         summary_append(summary, summary_sz,
                        "No supported browser detected.\n"
-                       "Supported: Chrome, Edge, Brave, Vivaldi, Opera.");
+                       "Supported: Chrome, Edge, Brave, Vivaldi, Opera, Firefox/ESR.");
     } else if (valid == detected) {
         char line[256];
         snprintf(line, sizeof(line), "%d of %d browser(s) registered.", valid, detected);
@@ -555,27 +609,33 @@ int browser_ext_register(char *summary, size_t summary_sz) {
 }
 
 int browser_ext_unregister(char *summary, size_t summary_sz) {
-    char manifest[1024];
+    char manifests[2][1024];
     int removed = 0;
     int present = 0;
     int i;
 
     if (summary && summary_sz) summary[0] = '\0';
-
-    expected_manifest_path(manifest, sizeof(manifest));
-    if (manifest[0])
-        summary_appendf(summary, summary_sz, "Host manifest: %s", manifest);
-    summary_append(summary, summary_sz, "");
+    for (int family = 0; family < 2; family++)
+        expected_manifest_path(family, manifests[family], sizeof(manifests[family]));
 
     for (i = 0; i < PROBE_COUNT; i++) {
         const browser_probe_t *probe = &k_probes[i];
         char label[160];
-        int had_entry;
+        char entry[1024];
+        const char *owned = manifests[probe->firefox];
 
-        /* Check the entry rather than the install: an entry can survive an
-         * uninstall, and that is exactly the case worth cleaning up. */
-        had_entry = inspect_entry(probe, NULL, 0) != ENTRY_ABSENT;
-        if (!had_entry) continue;
+        /* Check the registry even for uninstalled browsers, but leave
+         * registrations for another Ludo installation untouched. */
+        int result = read_registry_value(probe->reg_key, entry, sizeof(entry));
+        if (result < 0) {
+            summary_appendf(summary, summary_sz, "  [fail]    %s (unreadable registry entry)", probe->label);
+            continue;
+        }
+        if (!result) continue;
+        if (!owned[0] || !same_path(entry, owned)) {
+            summary_appendf(summary, summary_sz, "  [kept]    %s (another installation)", probe->label);
+            continue;
+        }
 
         present++;
         if (remove_registry_entry(probe->reg_key)) {
@@ -588,25 +648,31 @@ int browser_ext_unregister(char *summary, size_t summary_sz) {
     }
 
     /* Remove the manifest itself, but only when no browser still points at it. */
-    if (manifest[0]) {
+    for (int family = 0; family < 2; family++) {
+        const char *manifest = manifests[family];
         int still_used = 0;
+        if (!manifest[0]) continue;
         for (i = 0; i < PROBE_COUNT; i++) {
-            if (inspect_entry(&k_probes[i], NULL, 0) != ENTRY_ABSENT) {
+            char entry[1024];
+            int result = read_registry_value(k_probes[i].reg_key, entry, sizeof(entry));
+            if (result < 0 || (result > 0 && same_path(entry, manifest))) {
                 still_used = 1;
                 break;
             }
         }
         if (!still_used && file_exists_utf8(manifest)) {
-            if (remove(manifest) == 0)
-                summary_append(summary, summary_sz, "  [removed] host manifest");
+            wchar_t *path = utf8_to_wide_dup(manifest);
+            if (path && DeleteFileW(path))
+                summary_appendf(summary, summary_sz, "  [removed] %s", manifest);
             else
-                summary_append(summary, summary_sz, "  [fail]    host manifest (in use?)");
+                summary_appendf(summary, summary_sz, "  [fail]    %s", manifest);
+            free(path);
         }
     }
 
     summary_append(summary, summary_sz, "");
     if (present == 0) {
-        summary_append(summary, summary_sz, "Nothing to unregister — no browser had an entry.");
+        summary_append(summary, summary_sz, "No browser entries pointed to this Ludo installation.");
     } else {
         char line[256];
         snprintf(line, sizeof(line), "%d of %d entr%s removed.", removed, present,
@@ -624,13 +690,7 @@ int browser_ext_detected_count(void) {
 }
 
 int browser_ext_existing_entry_count(void) {
-    int count = 0;
-    int i;
-
-    for (i = 0; i < PROBE_COUNT; i++) {
-        if (inspect_entry(&k_probes[i], NULL, 0) != ENTRY_ABSENT) count++;
-    }
-    return count;
+    return 0;
 }
 
 int browser_ext_status(char *summary, size_t summary_sz) {

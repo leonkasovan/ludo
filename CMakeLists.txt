@@ -517,7 +517,12 @@ endif()
 
 install(TARGETS ludo DESTINATION .)
 install(DIRECTORY res/ DESTINATION res)
-install(DIRECTORY browser_ext/ DESTINATION browser_ext)
+install(DIRECTORY browser_ext/ DESTINATION browser_ext
+    PATTERN "manifest.firefox.json" EXCLUDE)
+install(DIRECTORY browser_ext/ DESTINATION browser_ext_firefox
+    PATTERN "manifest*.json" EXCLUDE)
+install(FILES browser_ext/manifest.firefox.json
+    DESTINATION browser_ext_firefox RENAME manifest.json)
 install(DIRECTORY tools/ DESTINATION tools)
 if(WIN32)
     # WebView2 loader next to the exe (required by windows/webview.cpp)
@@ -639,6 +644,11 @@ add_custom_target(browser_ext
     COMMAND ${CMAKE_COMMAND}
             -DBROWSER_EXT_SRC=${BROWSER_EXT_SRC}
             -DBROWSER_EXT_STAGE=${BROWSER_EXT_STAGE}
+            -P ${BROWSER_EXT_SCRIPT}
+    COMMAND ${CMAKE_COMMAND}
+            -DBROWSER_EXT_SRC=${BROWSER_EXT_SRC}
+            -DBROWSER_EXT_STAGE=${BROWSER_EXT_STAGE}_firefox
+            -DBROWSER_EXT_FIREFOX=ON
             -P ${BROWSER_EXT_SCRIPT}
     COMMENT "Staging and verifying the Ludo browser extension"
     VERBATIM

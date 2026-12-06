@@ -16,6 +16,11 @@ async function load() {
     catchEl.checked = !!stored.catchDownloads;
     minSizeEl.value = stored.minSize;
     skipEl.value = stored.skipExtensions;
+    if (!chrome.downloads.onDeterminingFilename) {
+        catchEl.checked = false;
+        catchEl.disabled = minSizeEl.disabled = skipEl.disabled = true;
+        savedEl.textContent = 'Automatic takeover is unavailable in this browser. Use Send to Ludo instead.';
+    }
 }
 
 async function save() {

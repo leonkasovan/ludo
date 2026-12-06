@@ -1887,7 +1887,8 @@ static void on_register_browser_ext_clicked(uiMenuItem *sender, uiWindow *w, voi
                  "  Microsoft Edge\n"
                  "  Brave\n"
                  "  Vivaldi\n"
-                 "  Opera");
+                 "  Opera\n"
+                 "  Firefox / Firefox ESR");
         return;
     }
 
@@ -1901,25 +1902,9 @@ static void on_unregister_browser_ext_clicked(uiMenuItem *sender, uiWindow *w, v
     (void)sender; (void)w; (void)data;
 
     char summary[4096];
-    int existing = browser_ext_existing_entry_count();
-
-    /* Check the status first: report what is registered, and stop early when
-     * there is nothing to remove instead of asking for a pointless confirm. */
-    browser_ext_status(summary, sizeof(summary));
-
-    if (existing == 0) {
-        gui_log(LOG_WARNING, "No browser extension registration found — nothing to unregister.");
-        uiMsgBox(g_gui.window, "Unregister Browser Extensions", summary);
-        return;
-    }
-
-    gui_log(LOG_INFO, "Found %d browser extension registration(s) to remove.", existing);
-    uiMsgBox(g_gui.window, "Unregister Browser Extensions", summary);
-
-    /* Unregistering is destructive but trivially reversible from this same
-     * menu, so it is logged rather than gated behind a second dialog. */
-    browser_ext_unregister(summary, sizeof(summary));
-    gui_log(LOG_INFO, "Browser extension registrations removed.");
+    /* Also run with no registry entries, so orphaned manifests are cleaned up. */
+    int removed = browser_ext_unregister(summary, sizeof(summary));
+    gui_log(LOG_INFO, "Removed %d browser extension registration(s) for this installation.", removed);
     uiMsgBox(g_gui.window, "Unregister Browser Extensions", summary);
 }
 

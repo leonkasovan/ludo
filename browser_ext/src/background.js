@@ -295,7 +295,7 @@ async function cookiesFor(url) {
  * A successful native-message send is not an acceptance: the host answers with
  * result "1" only once the GUI has actually queued the download.
  */
-chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
     const documentUrl = item.referrer || '';
 
     const answer = (decision) => {

@@ -12,7 +12,7 @@ browser extension  ──stdio (native messaging)──▶  wenativehost.exe
                                                    ludo.exe (GUI)
 ```
 
-* **`browser_ext/`** — this extension. Chrome/Edge/Brave/Vivaldi/Opera, MV3.
+* **`browser_ext/`** — shared MV3 extension source, packaged separately for Chromium and Firefox.
 * **`src/ipc/wenativehost.c`** — the native host Chrome spawns. It answers
   `handshake` itself and forwards `create_downloads`, `video_sniffer` and
   `window` to Ludo over the `ludo_ipc` pipe.
@@ -29,11 +29,11 @@ the **Tools** menu:
 
 | Menu item | What it does |
 |---|---|
-| **Browser Extension Status** | Read-only. Shows, per installed browser, whether it is registered (`[ok]`), pointing at a stale path (`[stale]`), or not registered (`[none]`). |
+| **Browser Extension Status** | Read-only. Checks the registry path, manifest JSON and extension ID, and host executable. Reports `[ok]`, `[stale]`, or `[none]`. |
 | **Register Browser Extensions** | Checks each entry first, writes only the missing or stale ones, and leaves valid entries untouched. |
-| **Unregister Browser Extensions** | Shows the current status, then removes the entries and deletes the host manifest. |
+| **Unregister Browser Extensions** | Removes registrations for the running Ludo copy and cleans up its unreferenced manifests. Leaves other Ludo copies registered. |
 
-All three probe for installed browsers first and only touch the ones they find:
+Status and Register probe for installed browsers. Unregister also checks entries left by removed browsers:
 
 | Browser | Detected by |
 |---|---|
@@ -42,6 +42,7 @@ All three probe for installed browsers first and only touch the ones they find:
 | Brave | `HKCU\Software\BraveSoftware\Brave-Browser`, updater key, or `brave.exe` |
 | Vivaldi | `HKCU\Software\Vivaldi` or `vivaldi.exe` |
 | Opera | `HKCU\Software\Opera Software` or `opera.exe` |
+| Firefox / Firefox ESR | Mozilla Firefox registry keys or `firefox.exe` |
 
 Registering a browser means two things:
 
@@ -51,6 +52,9 @@ Registering a browser means two things:
 2. set `HKCU\Software\<vendor>\NativeMessagingHosts\com.ludo.download_manager`
    to that manifest path
 
+Firefox uses a separate `com.ludo.download_manager.firefox.json` with
+`allowed_extensions: ["ludo@leonkasovan.github.io"]`. Its registry key is
+`HKCU\Software\Mozilla\NativeMessagingHosts\com.ludo.download_manager`.
 Registry writes go to `HKCU`, so no administrator rights are needed.
 
 ### Existing entries are checked, not overwritten
@@ -82,7 +86,7 @@ cmake --build build --target browser_ext
 
 It runs `cmake/verify_browser_ext.cmake`, which:
 
-* copies `browser_ext/` to `build/browser_ext/`
+* stages the Chromium manifest in `build/browser_ext/` and the Firefox manifest in `build/browser_ext_firefox/`
 * checks `manifest.json` parses and is `manifest_version: 3`
 * checks every `.js` / `.html` / `.css` / `.png` / `.svg` path the manifest
   mentions actually exists
@@ -93,7 +97,7 @@ Those are exactly the mistakes Chrome reports only as *"Failed to load
 extension"* with no detail, so they are worth failing at build time. The target
 is not part of the default build; run it explicitly, or just
 `cmake --install build --prefix install`, which copies the unpacked extension to
-`install/browser_ext/`.
+`install/browser_ext/` and `install/browser_ext_firefox/`.
 
 ## Installing the extension
 
@@ -121,6 +125,45 @@ SHA-256 over the DER-encoded public key, hex mapped onto `a`–`p`. If you
 regenerate the key you must update the ID in **all three** places:
 `manifest.json` (`key`), `src/browser_ext.c` (`LUDO_EXT_ID`), and this README.
 `cmake --build build --target browser_ext` fails when they disagree.
+
+### Firefox and Firefox ESR (Windows)
+
+1. Install Ludo and run **Tools → Register Browser Extensions** from the copy you want Firefox to use.
+2. Open `about:debugging#/runtime/this-firefox`, select **Load Temporary Add-on**, and choose `install/browser_ext_firefox/manifest.json`.
+3. Use the toolbar popup or context menu to send a page, link, or media URL to Ludo. Automatic download takeover is Chromium-only.
+
+The temporary add-on is removed when Firefox restarts. Persistent installation in standard Firefox requires a Mozilla-signed add-on; the unpacked package is not signed.
+
+#### Persistent installation for development
+
+Use **Firefox Developer Edition** with a separate development profile. The
+setting below disables add-on signature checks for the entire profile, so do
+not use it in your everyday browsing profile. This does not work in standard
+Firefox Release.
+
+1. Open `about:profiles` in Firefox Developer Edition, create a profile for
+   Ludo development, and launch it.
+2. In that profile, open `about:config` and set
+   `xpinstall.signatures.required` to `false`.
+3. Build and install Ludo, then run the following PowerShell commands from
+   the repository root to package the Firefox extension. The wildcard puts
+   `manifest.json` at the root of the archive rather than inside a folder.
+
+   ```powershell
+   Compress-Archive -Path .\install\browser_ext_firefox\* -DestinationPath .\install\ludo-firefox-dev.zip -Force
+   Move-Item .\install\ludo-firefox-dev.zip .\install\ludo-firefox-dev.xpi -Force
+   ```
+
+4. In the development profile, open `about:addons`, click the gear icon,
+   choose **Install Add-on From File…**, and select `ludo-firefox-dev.xpi`.
+5. From the Ludo copy you want to use, run **Tools → Register Browser
+   Extensions**. Restart Firefox Developer Edition and check that the add-on
+   is still installed and that its toolbar popup reports a connection.
+
+To update the development build, repackage and reinstall the `.xpi`. Keep the
+Gecko add-on ID `ludo@leonkasovan.github.io` unchanged so it matches the native
+host manifest. When finished, remove the development profile or reset
+`xpinstall.signatures.required` to restore signature enforcement.
 
 ## Troubleshooting
 
