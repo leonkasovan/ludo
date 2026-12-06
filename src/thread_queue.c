@@ -166,6 +166,25 @@ int task_queue_pop(TaskQueue *q, URLTask *out) {
     return 1;
 }
 
+/* Non-blocking counterpart to task_queue_pop: returns 0 instead of waiting
+   when the queue is empty. For a caller that drains the queue once at
+   shutdown (the console build) rather than servicing it forever. */
+int task_queue_try_pop(TaskQueue *q, URLTask *out) {
+    int have;
+
+    if (!q || !out) return 0;
+    ludo_mutex_lock(&q->mutex);
+    have = (q->count > 0);
+    if (have) {
+        *out    = q->buf[q->head];
+        q->head = (q->head + 1) % q->capacity;
+        q->count--;
+        ludo_cond_broadcast(&q->not_full);
+    }
+    ludo_mutex_unlock(&q->mutex);
+    return have;
+}
+
 void task_queue_shutdown(TaskQueue *q) {
     ludo_mutex_lock(&q->mutex);
     q->shutdown = 1;

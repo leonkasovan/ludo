@@ -62,7 +62,14 @@
         DWORD bytes_written;
         // Prefix length in little-endian (same as browser protocol)
         BOOL success = WriteFile(handle, &length, sizeof(length), &bytes_written, NULL);
-        if (!success || bytes_written != sizeof(length))
+        if (!success) {
+            DWORD error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+                error == ERROR_PIPE_NOT_CONNECTED)
+                return IPC_ERR_DISCONNECTED;
+            return IPC_ERR_SEND;
+        }
+        if (bytes_written != sizeof(length))
             return IPC_ERR_SEND;
         
         success = WriteFile(handle, data, length, &bytes_written, NULL);
@@ -152,11 +159,13 @@
     int ipc_send(ipc_handle_t handle, const uint8_t* data, uint32_t length) {
         // Send length prefix (network byte order? Use same as Windows: little-endian)
         uint32_t len_le = length;  // On little-endian machines no conversion needed
-        ssize_t sent = send(handle, &len_le, sizeof(len_le), 0);
+        ssize_t sent = send(handle, &len_le, sizeof(len_le), MSG_NOSIGNAL);
+        if (sent < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN))
+            return IPC_ERR_DISCONNECTED;
         if (sent != sizeof(len_le))
             return IPC_ERR_SEND;
         
-        sent = send(handle, data, length, 0);
+        sent = send(handle, data, length, MSG_NOSIGNAL);
         if (sent != (ssize_t)length)
             return IPC_ERR_SEND;
         

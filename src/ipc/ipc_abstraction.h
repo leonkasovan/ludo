@@ -22,6 +22,7 @@
 #define IPC_ERR_SEND    2
 #define IPC_ERR_RECV    3
 #define IPC_ERR_CLOSE   4
+#define IPC_ERR_DISCONNECTED 5  // Peer disconnected before any payload was sent
 
 // Initialize the IPC library (platform-specific setup)
 int ipc_init(void);
@@ -31,7 +32,8 @@ int ipc_init(void);
 ipc_handle_t ipc_connect(const char* server_name);
 
 // Send a message (raw bytes) over IPC
-// Returns IPC_OK on success
+// Returns IPC_OK on success. Only IPC_ERR_DISCONNECTED guarantees the
+// payload was not sent and may be replayed on a new connection.
 int ipc_send(ipc_handle_t handle, const uint8_t* data, uint32_t length);
 
 // Receive a message (allocates buffer, caller must free)

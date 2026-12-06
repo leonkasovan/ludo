@@ -94,6 +94,18 @@ static int has_active_downloads(void) {
     return download_manager_has_active();
 }
 
+static int console_process_url(lua_State *L, const char *url) {
+    if (lua_engine_process_url_l(L, url)) return 1;
+
+    fprintf(stderr, "[ludo] No plugin for URL — starting direct download: %.440s\n", url);
+    if (download_manager_add(url, download_manager_get_output_dir(), DOWNLOAD_NOW,
+                             NULL, NULL, NULL, NULL, NULL, NULL) > 0) {
+        return 1;
+    }
+    fprintf(stderr, "[ludo] Could not queue direct download: %.440s\n", url);
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     const char *file_path = NULL;
     int urls_from_args = 0;
@@ -136,6 +148,17 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    /* Report missing plugins separately from direct-download fallback. Relative
+     * plugin paths resolve against the executable's directory. */
+    lua_engine_info();
+    if (lua_engine_plugin_count() == 0) {
+        fprintf(stderr,
+                "Warning: no plugins loaded from \"%s\". URLs will be attempted "
+                "as direct downloads. To enable plugins, run the installed copy "
+                "(cmake --install).\n",
+                cfg ? cfg->plugin_dir : "plugins");
+    }
+
     signal(SIGINT, console_signal_handler);
 
     lua_State *L = lua_engine_create_state();
@@ -153,7 +176,7 @@ int main(int argc, char *argv[]) {
         if (argv[i][0] == '-') continue;
         total++;
         fprintf(stderr, "Processing: %s\n", argv[i]);
-        if (lua_engine_process_url_l(L, argv[i])) handled++;
+        if (console_process_url(L, argv[i])) handled++;
     }
 
     if (file_path) {
@@ -175,13 +198,35 @@ int main(int argc, char *argv[]) {
                 if (len == 0 || line[0] == '#' || line[0] == ';') continue;
                 total++;
                 fprintf(stderr, "Processing: %s\n", line);
-                if (lua_engine_process_url_l(L, line)) handled++;
+                if (console_process_url(L, line)) handled++;
             }
             fclose(f);
         }
     }
 
     lua_engine_close_state(L);
+
+    /* Drain anything a plugin delegated through ludo.addURL(). The GUI build
+       has url_worker_thread() for this; without an equivalent here, a plugin
+       that queues a resolved URL (playlist expansion, embed delegation) would
+       report success while nothing was ever processed. Same policy as the GUI
+       worker: a plugin match runs the pipeline, otherwise download directly. */
+    {
+        lua_State *drain_L = lua_engine_create_state();
+        if (drain_L) {
+            URLTask task;
+            /* try_pop, so the loop ends when the queue empties: a delegated
+               URL may itself delegate, so keep going until it is drained. */
+            while (task_queue_try_pop(&g_url_queue, &task)) {
+                total++;
+                fprintf(stderr, "Processing queued: %s\n", task.url);
+                if (console_process_url(drain_L, task.url)) handled++;
+            }
+            lua_engine_close_state(drain_L);
+        } else {
+            fprintf(stderr, "Failed to create Lua state for queued URLs\n");
+        }
+    }
 
     while (has_active_downloads() && !g_shutdown_requested) msleep(500);
 

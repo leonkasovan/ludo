@@ -177,7 +177,8 @@ static int native_read_message(native_message_t *msg) {
 
     msg->data[length] = '\0';
     msg->length = length;
-    log_msg("Browser -> host: %s", (const char *)msg->data);
+    // Do not log browser payloads: they can contain cookies and signed URLs.
+    log_msg("Browser -> host: %u bytes", length);
     return 1;
 }
 
@@ -367,14 +368,25 @@ static int ensure_ludo_connection(void) {
 static int forward_to_ludo(const char *json_message, char **response_out) {
     uint8_t *resp_data = NULL;
     uint32_t resp_len = 0;
+    uint32_t length = (uint32_t)strlen(json_message);
+    int send_result;
 
     if (response_out) *response_out = NULL;
 
     if (!ensure_ludo_connection())
         return 0;
 
-    if (ipc_send(g_ludo_ipc, (const uint8_t *)json_message,
-                 (uint32_t)strlen(json_message)) != IPC_OK) {
+    send_result = ipc_send(g_ludo_ipc, (const uint8_t *)json_message, length);
+    if (send_result == IPC_ERR_DISCONNECTED) {
+        // The old pipe closed before the payload was sent. Reconnect and
+        // replay once; never replay a request whose delivery is uncertain.
+        log_msg("Ludo disconnected before send, reconnecting for this request");
+        reset_ludo_connection();
+        if (!ensure_ludo_connection())
+            return 0;
+        send_result = ipc_send(g_ludo_ipc, (const uint8_t *)json_message, length);
+    }
+    if (send_result != IPC_OK) {
         log_msg("IPC send failed, resetting connection");
         reset_ludo_connection();
         return 0;

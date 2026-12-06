@@ -65,16 +65,40 @@ function plugin.process(url)
         return
     end
 
-    ludo.logInfo("AcademicEarth: " .. #urls .. " lectures, queueing...")
-    local queued = 0
-    for _, u in ipairs(urls) do
-        if ludo.addURL and ludo.addURL(u) then queued = queued + 1 end
+    -- Lectures are hosted externally (almost always YouTube). Only delegate
+    -- what plugins/youtube.lua actually accepts: the Music host, a /watch
+    -- path, and an 11-character video id. Anything else — including YouTube
+    -- playlist links on the Music host — would be queued and then silently
+    -- rejected, so it is reported instead.
+    local function youtube_playable(u)
+        local host = (u:match("^https?://([^/]+)/") or ""):lower()
+        if host ~= "music.youtube.com" and host ~= "www.music.youtube.com" then
+            return false
+        end
+        if not u:match("^https?://[^/]+/watch/?[?#]") then return false end
+        local vid = u:match("[?&]v=([%w_%-]+)")
+        return vid ~= nil and #vid == 11
     end
-    if queued > 0 then
-        ludo.logSuccess("AcademicEarth: queued " .. queued .. "/" .. #urls
+
+    local resolvable, unsupported = 0, {}
+    for _, u in ipairs(urls) do
+        if youtube_playable(u) then
+            if ludo.addURL and ludo.addURL(u) then resolvable = resolvable + 1 end
+        else
+            local host = (u:match("^https?://([^/]+)/") or ""):lower()
+            unsupported[host] = (unsupported[host] or 0) + 1
+        end
+    end
+
+    if resolvable > 0 then
+        ludo.logSuccess("AcademicEarth: queued " .. resolvable .. "/" .. #urls
             .. " lectures from \"" .. tostring(title) .. "\"")
-    else
-        ludo.logError("AcademicEarth: could not queue lectures")
+    end
+    for host, n in pairs(unsupported) do
+        ludo.logError("AcademicEarth: " .. n .. "/" .. #urls
+            .. " lectures are hosted on " .. host
+            .. ", which Ludo cannot resolve (the youtube plugin accepts "
+            .. "music.youtube.com/watch?v=<11-char id> only)")
     end
 end
 

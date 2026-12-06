@@ -54,8 +54,13 @@ void task_queue_push_task(TaskQueue *q, const URLTask *task);
    (e.g. the Lua ludo.addURL API). */
 int  task_queue_try_push_task(TaskQueue *q, const URLTask *task);
 
-/* Consumer (worker thread) — blocks if empty; returns 0 on shutdown */
+/* Long-lived consumer — waits on an empty queue; returns 0 once shut down
+   and drained. To drain without waiting for future tasks, use try_pop. */
 int  task_queue_pop(TaskQueue *q, URLTask *out);
+
+/* Consumer — does not wait for new tasks. Returns 1 when a task was dequeued,
+   0 when the queue is empty (e.g. when the console finishes draining). */
+int  task_queue_try_pop(TaskQueue *q, URLTask *out);
 
 /* Signal all waiting consumers to wake up and exit */
 void task_queue_shutdown(TaskQueue *q);

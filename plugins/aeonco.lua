@@ -77,12 +77,14 @@ function plugin.process(url)
 
     ludo.logInfo("Aeon: embed → " .. embed_url)
 
-    -- Hand the embed URL to whichever plugin claims it (vimeo, youtube, …).
-    if ludo.addURL and ludo.addURL(embed_url) then
-        ludo.logSuccess("Aeon: queued " .. embed_url)
-    else
-        ludo.logError("Aeon: could not queue the embed URL")
-    end
+    -- Aeon only embeds Vimeo or YouTube, and Ludo can resolve neither: the
+    -- youtube plugin accepts music.youtube.com only, and there is no vimeo
+    -- plugin. Queueing would report success for a URL that silently falls
+    -- through to a direct download of the player page.
+    local host = (embed_url:match("^https?://([^/]+)/") or ""):lower()
+    ludo.logError("Aeon: this video is embedded from " .. host
+        .. ", which Ludo cannot resolve (no Vimeo plugin; the youtube plugin "
+        .. "accepts music.youtube.com only)")
 end
 
 return plugin

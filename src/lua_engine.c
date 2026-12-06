@@ -512,6 +512,10 @@ void lua_engine_info(void) {
     gui_log(LOG_INFO, "%s", msg);
 }
 
+int lua_engine_plugin_count(void) {
+    return g_engine.count;
+}
+
 /* Run a specific Lua script file headlessly. Returns 1 on success, 0 on error. */
 int lua_engine_run_script(const char *path) {
     gui_log(LOG_INFO, "[lua_engine] run_script: enter (%s)", path);

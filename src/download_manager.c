@@ -606,6 +606,11 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
         return 0;
     }
 
+    /* An HTTP error body is not part of the file and must not become the
+       starting offset of a subsequent retry. */
+    if (ctx->header_ctx && ctx->header_ctx->response_code >= 400)
+        return size * nmemb;
+
     if (ctx->resume_offset > 0 && !ctx->resume_checked) {
         long response_code = ctx->header_ctx ? ctx->header_ctx->response_code : 0;
         if (response_code == 200) {
@@ -835,8 +840,10 @@ static void perform_download(Download *d) {
     }
     if (g_mgr.share) curl_easy_setopt(curl, CURLOPT_SHARE, g_mgr.share);
 
+    int claimed_path = 0;
     for (int attempt = 0; attempt < max_attempts; attempt++) {
         curl_off_t resume_from = 0;
+        int reuse_empty = 0;
         FILE *fp = NULL;
         int pause_flag = 0;
         int cancel_flag = 0;
@@ -853,9 +860,13 @@ static void perform_download(Download *d) {
 #else
             struct stat st;
 #endif
-            int have_existing = (dm_stat_utf8(path, &st) == 0 && st.st_size > 0);
+            int have_existing = (dm_stat_utf8(path, &st) == 0);
             int ours = (have_existing && (int64_t)st.st_size == d->resume_bytes &&
                         d->resume_bytes > 0);
+            /* Zero bytes alone do not prove ownership. Only reuse an empty
+               path we claimed during this run of the download. */
+            reuse_empty = claimed_path && have_existing && st.st_size == 0
+                          && d->resume_bytes == 0;
 
             if (ours && hctx.content_length > 0 &&
                 (int64_t)st.st_size == hctx.content_length) {
@@ -890,6 +901,8 @@ static void perform_download(Download *d) {
             /* Provenance already established above: only our own partial file
                is ever opened for append. */
             fp = fopen_utf8(path, "ab");
+        } else if (reuse_empty) {
+            fp = fopen_utf8(path, "r+b");
         } else {
             /* Claim the name atomically so two workers starting together cannot
                both decide the same free name is available. */
@@ -899,9 +912,12 @@ static void perform_download(Download *d) {
                                           sizeof(d->status.filename),
                                           path, sizeof(path));
             ludo_mutex_unlock(&g_mgr.list_mutex);
-            if (fp)
+            if (fp) {
+                claimed_path = 1;
+                d->resume_bytes = 0;
                 dm_log("[perform_download] id=%d writing to %s",
                        d->status.id, path);
+            }
         }
         if (!fp) {
             ProgressUpdate upd = {0};
@@ -999,7 +1015,8 @@ static void perform_download(Download *d) {
         if (extra_hdrs) { curl_slist_free_all(extra_hdrs); extra_hdrs = NULL; }
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
-        fclose(fp);
+        /* The write callback may have reopened the file to restart a transfer. */
+        if (ctx.fp) fclose(ctx.fp);
         
         ludo_mutex_lock(&g_mgr.list_mutex);
         d->curl_handle = NULL;

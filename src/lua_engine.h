@@ -71,6 +71,11 @@ void lua_engine_shutdown(void);
 /* Log basic info about loaded plugins to the GUI log. */
 void lua_engine_info(void);
 
+/* Number of plugins currently registered. 0 means no URL can be matched to a
+ * plugin — almost always a missing plugins/ directory. Unmatched URLs use the
+ * direct-download fallback in the GUI worker and console. */
+int lua_engine_plugin_count(void);
+
 /* Run a specific Lua script file headlessly. Returns 1 on success, 0 on error. */
 int lua_engine_run_script(const char *path);
 
