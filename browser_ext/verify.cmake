@@ -1,7 +1,7 @@
 # Stage the browser extension into the build tree and sanity-check it.
 #
 # Invoked by the `browser_ext` target:
-#   cmake -DBROWSER_EXT_SRC=... -DBROWSER_EXT_STAGE=... -P verify_browser_ext.cmake
+#   cmake -DBROWSER_EXT_SRC=... -DBROWSER_EXT_STAGE=... -P browser_ext/verify.cmake
 #
 # The extension is plain JS/HTML/PNG — there is nothing to compile. What can
 # actually break is packaging: a manifest that no longer parses, or a file the

@@ -638,7 +638,7 @@ install(TARGETS wenativehost DESTINATION .)
 # mistakes Chrome reports only as "Failed to load extension".
 set(BROWSER_EXT_SRC    ${CMAKE_SOURCE_DIR}/browser_ext)
 set(BROWSER_EXT_STAGE  ${CMAKE_BINARY_DIR}/browser_ext)
-set(BROWSER_EXT_SCRIPT ${CMAKE_SOURCE_DIR}/cmake/verify_browser_ext.cmake)
+set(BROWSER_EXT_SCRIPT ${CMAKE_SOURCE_DIR}/browser_ext/verify.cmake)
 
 add_custom_target(browser_ext
     COMMAND ${CMAKE_COMMAND}

@@ -84,7 +84,7 @@ stages and validates it:
 cmake --build build --target browser_ext
 ```
 
-It runs `cmake/verify_browser_ext.cmake`, which:
+It runs `browser_ext/verify.cmake`, which:
 
 * stages the Chromium manifest in `build/browser_ext/` and the Firefox manifest in `build/browser_ext_firefox/`
 * checks `manifest.json` parses and is `manifest_version: 3`
