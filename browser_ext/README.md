@@ -145,14 +145,16 @@ Firefox Release.
    Ludo development, and launch it.
 2. In that profile, open `about:config` and set
    `xpinstall.signatures.required` to `false`.
-3. Build and install Ludo, then run the following PowerShell commands from
-   the repository root to package the Firefox extension. The wildcard puts
-   `manifest.json` at the root of the archive rather than inside a folder.
+3. Build and install Ludo, then run this command from the repository root:
 
-   ```powershell
-   Compress-Archive -Path .\install\browser_ext_firefox\* -DestinationPath .\install\ludo-firefox-dev.zip -Force
-   Move-Item .\install\ludo-firefox-dev.zip .\install\ludo-firefox-dev.xpi -Force
+   ```bash
+   cmake -E chdir install/browser_ext_firefox cmake -E tar cf ../ludo-firefox-dev.xpi --format=zip manifest.json icons src
    ```
+
+   This puts `manifest.json` at the archive root and writes asset paths with
+   forward slashes. Do not use Windows PowerShell's `Compress-Archive`: it can
+   store backslashes, so Firefox installs the add-on but cannot find its popup
+   or icons.
 
 4. In the development profile, open `about:addons`, click the gear icon,
    choose **Install Add-on From File…**, and select `ludo-firefox-dev.xpi`.
