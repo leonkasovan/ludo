@@ -25,6 +25,7 @@
 #include <dirent.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 extern char **environ;
 #endif
@@ -2205,6 +2206,83 @@ static int cmp_rows(const void *a, const void *b) {
     return g_sort_asc ? res : -res;
 }
 
+#ifndef _WIN32
+/* Collect children that have already exited. Spawning does not wait on them,
+   so without this each successful open would leave a zombie behind. WNOHANG
+   keeps it off the GUI's critical path. */
+static void reap_exited_children(void) {
+    while (waitpid(-1, NULL, WNOHANG) > 0) { }
+}
+#endif
+
+/* Handles double-click on a download row: opens the finished file with the
+   system default handler. Rows that are not COMPLETED are ignored. */
+static void on_download_row_double_clicked(uiTable *t, int row, void *data) {
+    (void)t; (void)data;
+    char path[2048];
+    FILE *probe;
+
+    if (row < 0 || row >= g_gui.row_count) return;
+    DownloadRow *r = &g_gui.rows[row];
+
+    if (r->status.state != DOWNLOAD_STATE_COMPLETED) {
+        gui_log(LOG_INFO, "Download not completed yet: %s", r->status.filename);
+        return;
+    }
+    if (!download_manager_get_path(r->status.id, path, sizeof(path)) || path[0] == '\0') {
+        gui_log(LOG_ERROR, "Cannot resolve file path for: %s", r->status.filename);
+        return;
+    }
+    probe = fopen_utf8(path, "rb");
+    if (!probe) {
+        /* Absent, or present but not readable — say what we know. */
+        gui_log(LOG_ERROR, "Cannot access file: %s", path);
+        return;
+    }
+    fclose(probe);
+    gui_log(LOG_INFO, "Opening: %s", path);
+
+#ifdef _WIN32
+    /* ShellExecuteW resolves relative paths unreliably (SE_ERR_FNF), so make
+       the path absolute first, as on_open_download_folder_clicked does. */
+    {
+        wchar_t *path_w = utf8_to_wide_dup(path);
+        wchar_t wide_buf[4096];
+        wchar_t *abs_path_w = NULL;
+        if (path_w) {
+            abs_path_w = _wfullpath(wide_buf, path_w, sizeof(wide_buf) / sizeof(wide_buf[0]));
+            if (!abs_path_w) abs_path_w = path_w;
+            if ((INT_PTR)ShellExecuteW(NULL, L"open", abs_path_w, NULL, NULL, SW_SHOWNORMAL) <= 32) {
+                gui_log(LOG_ERROR, "Failed to open file: %s", path);
+            }
+            free(path_w);
+        } else {
+            gui_log(LOG_ERROR, "Failed to open file: %s", path);
+        }
+    }
+#else
+    {
+        char abs_path[4096];
+        pid_t pid;
+        /* Openers leave their children unreaped; collect any that already
+           exited so they do not pile up as zombies. Never blocks. */
+        reap_exited_children();
+        if (!realpath(path, abs_path)) {
+            gui_log(LOG_ERROR, "Failed to open file: %s", path);
+            return;
+        }
+#ifdef __APPLE__
+        char *argv[] = { "open", abs_path, NULL };
+#else
+        char *argv[] = { "xdg-open", abs_path, NULL };
+#endif
+        if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) != 0) {
+            gui_log(LOG_ERROR, "Failed to open file: %s", abs_path);
+        }
+    }
+#endif
+}
+
 static void on_header_clicked(uiTable *t, int column, void *data) {
     (void)t; (void)data;
     /* Skip sorting for Checkbox (0), Progress (6), and Remove Button (7) */
@@ -2294,6 +2372,7 @@ void gui_create(void) {
 
     /* Handle header clicks for sorting */
     uiTableHeaderOnClicked(t, on_header_clicked, NULL);
+    uiTableOnRowDoubleClicked(t, on_download_row_double_clicked, NULL);
 
     /* Append columns in new order: id, name, size, status, added, speed, progress */
     uiTableAppendCheckboxColumn(t, "#", 0, uiTableModelColumnAlwaysEditable);

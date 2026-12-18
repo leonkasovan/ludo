@@ -140,6 +140,10 @@ void download_manager_set_output_dir(const char *output_dir);
 /* Lookup a single download by id (thread-safe read) */
 int download_manager_find_status(int id, DownloadStatus *out);
 
+/* Resolve the on-disk path of a download by id (thread-safe). Returns 1 and
+   writes the path into out when the id is known, 0 otherwise. */
+int download_manager_get_path(int id, char *out, size_t out_sz);
+
 /* Snapshot up to max download statuses (newest first) into out; returns the
    number written. Thread-safe. */
 int download_manager_snapshot(DownloadStatus *out, int max);

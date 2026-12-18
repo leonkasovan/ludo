@@ -378,14 +378,18 @@ static void filename_from_url(const char *url, char *out, size_t out_sz) {
     decode_filename_component(encoded, out, out_sz);
 }
 
-static void build_download_path(const Download *d, char *path, size_t path_sz) {
+/* Compose the on-disk path of a download into path. Returns 1 when the whole
+   path fitted in path_sz, 0 when it had to be truncated. */
+static int build_download_path(const Download *d, char *path, size_t path_sz) {
     const char *sep = "";
     size_t dlen = strlen(d->output_dir);
+    int n;
     if (dlen > 0) {
         char last = d->output_dir[dlen - 1];
         if (last != '/' && last != '\\') sep = "/";
     }
-    snprintf(path, path_sz, "%s%s%s", d->output_dir, sep, d->status.filename);
+    n = snprintf(path, path_sz, "%s%s%s", d->output_dir, sep, d->status.filename);
+    return (n >= 0 && (size_t)n < path_sz);
 }
 
 static void probe_download_head(const char *url, HeaderCtx *hctx, const char *cookie_file) {
@@ -515,7 +519,7 @@ static void sync_download_size_from_disk(Download *d) {
     struct stat st;
 #endif
 
-    build_download_path(d, path, sizeof(path));
+    (void)build_download_path(d, path, sizeof(path));
     if (dm_stat_utf8(path, &st) != 0) return;
 
     d->status.downloaded_bytes = (int64_t)st.st_size;
@@ -1975,7 +1979,7 @@ int download_manager_add(const char *url, const char *output_dir, DownloadMode m
 
         result->id          = d->status.id;
         result->status_code = hctx.response_code;
-        build_download_path(d, result->output_path, sizeof(result->output_path));
+        (void)build_download_path(d, result->output_path, sizeof(result->output_path));
     }
 
     memset(&task, 0, sizeof(task));
@@ -2134,6 +2138,24 @@ int download_manager_find_status(int id, DownloadStatus *out) {
     ludo_mutex_lock(&g_mgr.list_mutex);
     for (Download *d = g_mgr.list; d; d = d->next) {
         if (d->status.id == id) { *out = d->status; found = 1; break; }
+    }
+    ludo_mutex_unlock(&g_mgr.list_mutex);
+    return found;
+}
+
+int download_manager_get_path(int id, char *out, size_t out_sz) {
+    int found = 0;
+    if (!out || out_sz == 0) return 0;
+    out[0] = '\0';
+    ludo_mutex_lock(&g_mgr.list_mutex);
+    for (Download *d = g_mgr.list; d; d = d->next) {
+        if (d->status.id == id) {
+            /* build_download_path reports truncation directly, so a partial
+               name is never handed to the caller. */
+            found = build_download_path(d, out, out_sz) && out[0] != '\0';
+            if (!found) out[0] = '\0';
+            break;
+        }
     }
     ludo_mutex_unlock(&g_mgr.list_mutex);
     return found;
