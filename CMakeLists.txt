@@ -611,6 +611,31 @@ endif()
 
 install(TARGETS ludocon DESTINATION .)
 
+if(WIN32)
+    add_executable(mp4audio
+        src/mp4audio/mp4audio.c
+        src/mp4audio/adts.c
+        src/mp4audio/m4a.c
+    )
+    if(CMAKE_CONFIGURATION_TYPES)
+        set_target_properties(mp4audio PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/tools")
+    else()
+        set_target_properties(mp4audio PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tools")
+    endif()
+    target_compile_definitions(mp4audio PRIVATE MP4AUDIO)
+    if(MINGW)
+        target_compile_definitions(mp4audio PRIVATE __USE_MINGW_ANSI_STDIO=0)
+        target_link_options(mp4audio PRIVATE -static -municode)
+    endif()
+    add_dependencies(ludocon mp4audio)
+    if(TARGET ludo)
+        add_dependencies(ludo mp4audio)
+    endif()
+    install(TARGETS mp4audio DESTINATION tools)
+endif()
+
 set(WENATIVEHOST_SOURCES
     src/ipc/wenativehost.c
     src/ipc/ipc_abstraction.c
