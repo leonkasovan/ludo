@@ -77,9 +77,9 @@ static int lua_ludo_new_download(lua_State *L) {
     lua_gettable(L, LUA_REGISTRYINDEX);
     original_url = lua_tostring(L, -1);
     memset(&result, 0, sizeof(result));
-    const char *cookie_file = http_module_get_cookie_file(L);
+    const CookieSource *cookies = http_module_get_cookie_source(L);
     int id = download_manager_add(url, output_dir, (DownloadMode)mode, original_url,
-                                  hint_filename, extra_headers, NULL, cookie_file,
+                                  hint_filename, extra_headers, NULL, cookies,
                                   &result);
     lua_pop(L, 1);
     if (id < 0) result.id = id;
@@ -267,9 +267,9 @@ static int lua_ludo_queue_download(lua_State *L) {
     const char *hint_filename = luaL_optstring(L, 2, NULL);
     char headers_buf[4096] = {0};
     const char *extra_headers = collect_headers(L, 3, headers_buf, sizeof(headers_buf));
-    const char *cookie_file = http_module_get_cookie_file(L);
+    const CookieSource *cookies = http_module_get_cookie_source(L);
     int id = download_manager_add(url, NULL, DOWNLOAD_NOW, NULL, hint_filename,
-                                  extra_headers, NULL, cookie_file, NULL);
+                                  extra_headers, NULL, cookies, NULL);
     if (id < 0) return luaL_error(L, "queueDownload failed");
     lua_pushinteger(L, id);
     return 1;

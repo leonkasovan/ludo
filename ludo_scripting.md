@@ -883,6 +883,20 @@ local body, status = http.post(
 )
 ```
 
+### Automatic plugin cookies
+
+Place a cookie file next to its plugin with the same basename. For example,
+`plugins/youtube.lua` can use `plugins/youtube.txt` or `plugins/youtube.json`.
+Ludo prefers the Netscape `.txt` file when both are present. For JSON, use a
+browser export that contains a cookie array or an object with a `cookies` array.
+
+Ludo reads the file when the matched plugin makes HTTP requests or queues
+downloads. Queued downloads retain the file reference across restarts. Ludo
+reads both automatic file formats in read-only mode. A plugin can use
+`http.set_cookie()` to select its own jar or `http.clear_cookies()` to clear
+the choice for that invocation. An explicit HTTP `cookies` option also takes
+priority over the automatic file for that request.
+
 ### 4.5 `http.set_cookie(filepath)`
 
 Set a file path for persistent cookie storage. All subsequent HTTP requests

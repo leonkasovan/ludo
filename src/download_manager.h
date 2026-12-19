@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <curl/curl.h>
+#include "cookie_source.h"
 #include "thread_queue.h"
 
 /* ------------------------------------------------------------------ */
@@ -65,7 +66,7 @@ struct Download {
     int              marked_for_removal;
     char             extra_headers[4096]; /* optional "Name: Value\n" pairs appended to GET request */
     char             post_data[4096];     /* optional POST body for intercepted browser downloads */
-    char             cookie_file[512];   /* path to Netscape cookie jar for this download */
+    CookieSource     cookies;            /* cookie file reference copied at enqueue */
     Download        *next;
 };
 
@@ -108,13 +109,13 @@ void download_manager_shutdown(void);
                   the URL-derived name. Pass NULL to keep the default behaviour.
    post_data: optional HTTP request body; when non-empty the transfer is sent as
                a POST instead of a GET.
-   cookie_file: optional path to a Netscape-format cookie jar to send with the
-                download request. Pass NULL for no cookies.
+   cookies: optional cookie file reference for the download request.
+            Pass NULL for no cookies.
    When result is non-NULL, fills it with preflight status/output-path data. */
 int  download_manager_add(const char *url, const char *output_dir, DownloadMode mode,
                            const char *original_url, const char *hint_filename,
                            const char *extra_headers, const char *post_data,
-                           const char *cookie_file,
+                           const CookieSource *cookies,
                            DownloadAddResult *result);
 
 /* Pause / resume / remove — may be called from the GUI thread */

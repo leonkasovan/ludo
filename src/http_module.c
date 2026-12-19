@@ -12,12 +12,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <ctype.h>
 
 #include <lua.h>
 #include <lauxlib.h>
 #include <curl/curl.h>
 
 #ifdef DEBUG
+static bool mentions_cookie(const char *data, size_t size) {
+    for (size_t i = 0; i + 6 <= size; i++) {
+        const char *word = "cookie";
+        size_t j = 0;
+        while (j < 6 && tolower((unsigned char)data[i + j]) == word[j]) j++;
+        if (j == 6) return true;
+    }
+    return false;
+}
+
 static int curl_shared_debug_cb(CURL *handle, curl_infotype type,
                                  char *data, size_t size, void *userp)
 {
@@ -30,14 +41,14 @@ static int curl_shared_debug_cb(CURL *handle, curl_infotype type,
         while (start < size) {
             size_t end = start;
             while (end < size && data[end] != '\r' && data[end] != '\n') end++;
-            if (end > start)
+            if (end > start && !mentions_cookie(data + start, end - start))
                 dm_log("[%s %s] %.*s", tag, dir, (int)(end - start), data + start);
             while (end < size && (data[end] == '\r' || data[end] == '\n')) end++;
             start = end;
         }
         return 0;
     }
-    if (type != CURLINFO_TEXT) return 0;
+    if (type != CURLINFO_TEXT || mentions_cookie(data, size)) return 0;
     char buf[256];
     size_t n = size < sizeof(buf) - 1 ? size : sizeof(buf) - 1;
     memcpy(buf, data, n);
@@ -85,7 +96,7 @@ void curl_setup_debug(CURL *curl, const char *tag) {
 #define HTTP_MAX_BODY (8 * 1024 * 1024)
 
 typedef struct {
-    char  cookie_file[512]; /* path to cookiejar, empty = in-memory */
+    HttpCookieContext cookies;
     char  last_url[4096];   /* final URL after redirects             */
 } HttpSession;
 
@@ -181,11 +192,25 @@ static HttpSession *get_session(lua_State *L) {
  * Apply the options table (at stack index `opts_idx`) to `curl`.
  * Pushes a struct curl_slist* for custom headers (caller must free it).
  */
-static struct curl_slist *apply_options(lua_State *L, CURL *curl, int opts_idx) {
+/* A GUI async callback can run on a different thread from plugin dispatch.
+   Keep their file choices separate even when both use the same Lua state. */
+static _Thread_local HttpCookieScope *current_cookie_scope;
+
+static HttpCookieContext *get_cookie_context(lua_State *L) {
+    for (HttpCookieScope *scope = current_cookie_scope; scope; scope = scope->previous)
+        if (scope->state == L) return &scope->context;
+    HttpSession *session = get_session(L);
+    return session ? &session->cookies : NULL;
+}
+
+static struct curl_slist *apply_options(lua_State *L, CURL *curl, int opts_idx,
+                                      const CookieSource *source) {
     struct curl_slist *headers = NULL;
 
-    if (opts_idx == 0 || lua_type(L, opts_idx) != LUA_TTABLE)
+    if (opts_idx == 0 || lua_type(L, opts_idx) != LUA_TTABLE) {
+        curl_apply_cookie_source(curl, source);
         return NULL;
+    }
 
     /* user_agent */
     lua_getfield(L, opts_idx, "user_agent");
@@ -245,8 +270,14 @@ static struct curl_slist *apply_options(lua_State *L, CURL *curl, int opts_idx) 
     lua_getfield(L, opts_idx, "cookies");
     if (lua_isstring(L, -1)) {
         const char *cpath = lua_tostring(L, -1);
-        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, cpath);
-        curl_easy_setopt(curl, CURLOPT_COOKIEJAR,  cpath);
+        /* Preserve the legacy combination of explicitly configured jars. */
+        curl_apply_cookie_source(curl, source && source->format == COOKIE_JAR ? source : NULL);
+        if (*cpath) {
+            curl_easy_setopt(curl, CURLOPT_COOKIEFILE, cpath);
+            curl_easy_setopt(curl, CURLOPT_COOKIEJAR, cpath);
+        }
+    } else {
+        curl_apply_cookie_source(curl, source);
     }
     lua_pop(L, 1);
 
@@ -512,18 +543,10 @@ static int http_request(lua_State *L, int method) {
     curl_setup_accept_encoding(curl);
     curl_easy_setopt(curl, CURLOPT_USERAGENT,
                      "Mozilla/5.0 LUDO/1.0");
-    /* Always enable cookie engine */
-    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, ""); /* activate in-memory jar */
 #ifdef DEBUG
     curl_setup_debug(curl, "http");
     dm_log("[http_request] %s", url);
 #endif
-
-    /* Apply session cookiejar if set */
-    if (session && session->cookie_file[0]) {
-        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, session->cookie_file);
-        curl_easy_setopt(curl, CURLOPT_COOKIEJAR,  session->cookie_file);
-    }
 
     if (method == 1) {
         curl_easy_setopt(curl, CURLOPT_NOBODY,   1L);
@@ -533,7 +556,8 @@ static int http_request(lua_State *L, int method) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(post_body));
     }
 
-    struct curl_slist *custom_hdrs = apply_options(L, curl, opts_idx);
+    struct curl_slist *custom_hdrs = apply_options(L, curl, opts_idx,
+                                                   http_module_get_cookie_source(L));
 
     CURLcode res = curl_easy_perform(curl);
 
@@ -592,20 +616,23 @@ static int lua_http_post(lua_State *L) { return http_request(L, 2); }
 
 static int lua_http_set_cookie(lua_State *L) {
     const char *path = luaL_checkstring(L, 1);
-    HttpSession *s = get_session(L);
-    if (s) {
-        strncpy(s->cookie_file, path, sizeof(s->cookie_file) - 1);
-        s->cookie_file[sizeof(s->cookie_file) - 1] = '\0';
+    HttpCookieContext *cookies = get_cookie_context(L);
+    if (cookies) {
+        snprintf(cookies->source.path, sizeof(cookies->source.path), "%s", path);
+        cookies->source.format = COOKIE_JAR;
+        cookies->explicit_choice = true;
     }
     return 0;
 }
 
 static int lua_http_clear_cookies(lua_State *L) {
-    HttpSession *s = get_session(L);
-    if (s) {
-        s->cookie_file[0] = '\0';
-        s->last_url[0]    = '\0';
+    HttpCookieContext *cookies = get_cookie_context(L);
+    if (cookies) {
+        cookies->source = (CookieSource){0};
+        cookies->explicit_choice = true;
     }
+    HttpSession *s = get_session(L);
+    if (s) s->last_url[0] = '\0';
     return 0;
 }
 
@@ -814,7 +841,7 @@ static int lua_http_read_cookie(lua_State *L) {
 typedef struct {
     char   url[4096];
     char   user_agent[256];
-    char   cookie_file[512];
+    HttpCookieContext cookies;
     long   timeout;
     int    callback_ref;
     lua_State *main_L;
@@ -836,6 +863,7 @@ typedef struct {
     int         callback_ref;
     lua_State   *main_L;
     unsigned    main_generation;
+    HttpCookieContext cookies;
 } AsyncHttpResult;
 
 #define MAX_TRACKED_STATES 16
@@ -1078,7 +1106,12 @@ static void async_http_on_main(void *data) {
         gui_log(LOG_ERROR, "[async_http] request failed: %s", r->error);
     }
 
-    if (lua_pcall(L, 3, 0, 0) != LUA_OK) {
+    bool scoped = r->cookies.scoped;
+    HttpCookieScope cookie_scope = {.context = r->cookies};
+    if (scoped) http_module_push_cookie_scope(L, &cookie_scope);
+    int callback_status = lua_pcall(L, 3, 0, 0);
+    if (scoped) http_module_pop_cookie_scope(&cookie_scope);
+    if (callback_status != LUA_OK) {
         const char *err = lua_tostring(L, -1);
         if (err) gui_log(LOG_ERROR, "[async_http] callback error: %s", err);
         lua_pop(L, 1);
@@ -1117,12 +1150,6 @@ static void *async_http_worker(void *arg) {
                          task.user_agent[0] ? task.user_agent
                                             : "Mozilla/5.0 LUDO/1.0");
 
-        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, ""); /* activate in-memory jar */
-        if (task.cookie_file[0]) {
-            curl_easy_setopt(curl, CURLOPT_COOKIEFILE, task.cookie_file);
-            curl_easy_setopt(curl, CURLOPT_COOKIEJAR,  task.cookie_file);
-        }
-
         if (task.method == 2 && task.post_data) {
             curl_easy_setopt(curl, CURLOPT_POST, 1L);
             curl_easy_setopt(curl, CURLOPT_POSTFIELDS, task.post_data);
@@ -1151,6 +1178,7 @@ static void *async_http_worker(void *arg) {
         curl_setup_debug(curl, "async_http");
         dm_log("[async_http] %s", task.url);
 #endif
+        curl_apply_cookie_source(curl, &task.cookies.source);
 
         CURLcode res = curl_easy_perform(curl);
 
@@ -1170,6 +1198,7 @@ static void *async_http_worker(void *arg) {
             result->callback_ref = task.callback_ref;
             result->main_L      = task.main_L;
             result->main_generation = task.main_generation;
+            result->cookies = task.cookies;
             uiQueueMain(async_http_on_main, result);
         } else {
             strbuf_free(&body_buf);
@@ -1276,9 +1305,8 @@ static int lua_http_get_async(lua_State *L) {
         lua_pop(L, 1);
     }
 
-    HttpSession *s = get_session(L);
-    if (s && s->cookie_file[0])
-        strncpy(task.cookie_file, s->cookie_file, sizeof(task.cookie_file) - 1);
+    HttpCookieContext *cookies = get_cookie_context(L);
+    if (cookies) task.cookies = *cookies;
 
     if (!async_http_queue_push(&task)) {
         async_http_task_clear(&task);
@@ -1366,9 +1394,8 @@ static int lua_http_post_async(lua_State *L) {
         lua_pop(L, 1);
     }
 
-    HttpSession *s = get_session(L);
-    if (s && s->cookie_file[0])
-        strncpy(task.cookie_file, s->cookie_file, sizeof(task.cookie_file) - 1);
+    HttpCookieContext *cookies = get_cookie_context(L);
+    if (cookies) task.cookies = *cookies;
 
     if (!async_http_queue_push(&task)) {
         async_http_task_clear(&task);
@@ -1533,9 +1560,26 @@ int http_raw_get(const char *url, const char *headers_str, HttpRawResult *result
     return 0;
 }
 
-const char *http_module_get_cookie_file(lua_State *L) {
-    HttpSession *s = get_session(L);
-    return (s && s->cookie_file[0]) ? s->cookie_file : NULL;
+const CookieSource *http_module_get_cookie_source(lua_State *L) {
+    HttpCookieContext *cookies = get_cookie_context(L);
+    return cookies && cookies->source.path[0] ? &cookies->source : NULL;
+}
+
+void http_module_push_cookie_scope(lua_State *L, HttpCookieScope *scope) {
+    scope->state = L;
+    scope->previous = current_cookie_scope;
+    scope->context.scoped = true;
+    current_cookie_scope = scope;
+}
+
+void http_module_pop_cookie_scope(const HttpCookieScope *scope) {
+    current_cookie_scope = scope->previous;
+}
+
+void http_module_load_plugin_cookies(lua_State *L, const char *plugin_path) {
+    HttpCookieContext *cookies = get_cookie_context(L);
+    if (cookies && !cookies->explicit_choice)
+        cookie_source_discover(plugin_path, &cookies->source);
 }
 
 /* ------------------------------------------------------------------ */

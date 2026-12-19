@@ -3,6 +3,8 @@
 
 #include <lua.h>
 #include <curl/curl.h>
+#include <stdbool.h>
+#include "cookie_source.h"
 
 /*
  * Registers the "http" library into the given Lua state.
@@ -54,8 +56,21 @@ int   http_raw_get(const char *url, const char *headers_str, HttpRawResult *resu
 void curl_setup_accept_encoding(CURL *curl);
 void curl_setup_debug(CURL *curl, const char *tag);
 
-/* Returns the per-Lua-state cookie file path set via http.set_cookie(),
-   or NULL if none is set. Thread-safe: only called from the Lua thread. */
-const char *http_module_get_cookie_file(lua_State *L);
+typedef struct {
+    CookieSource source;
+    bool explicit_choice;
+    bool scoped;
+} HttpCookieContext;
+
+typedef struct HttpCookieScope {
+    HttpCookieContext context;
+    lua_State *state;
+    struct HttpCookieScope *previous;
+} HttpCookieScope;
+
+const CookieSource *http_module_get_cookie_source(lua_State *L);
+void http_module_push_cookie_scope(lua_State *L, HttpCookieScope *scope);
+void http_module_pop_cookie_scope(const HttpCookieScope *scope);
+void http_module_load_plugin_cookies(lua_State *L, const char *plugin_path);
 
 #endif /* LUDO_HTTP_MODULE_H */

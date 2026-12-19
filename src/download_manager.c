@@ -392,7 +392,7 @@ static int build_download_path(const Download *d, char *path, size_t path_sz) {
     return (n >= 0 && (size_t)n < path_sz);
 }
 
-static void probe_download_head(const char *url, HeaderCtx *hctx, const char *cookie_file) {
+static void probe_download_head(const char *url, HeaderCtx *hctx, const CookieSource *cookies) {
     const LudoConfig *cfg = ludo_config_get();
     CURL *head;
     curl_off_t cl = 0;
@@ -415,11 +415,7 @@ static void probe_download_head(const char *url, HeaderCtx *hctx, const char *co
     curl_easy_setopt(head, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(head, CURLOPT_USERAGENT,
                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
-    curl_easy_setopt(head, CURLOPT_COOKIEFILE, ""); /* activate in-memory jar */
-    if (cookie_file && cookie_file[0]) {
-        curl_easy_setopt(head, CURLOPT_COOKIEFILE, cookie_file);
-        curl_easy_setopt(head, CURLOPT_COOKIEJAR,  cookie_file);
-    }
+    curl_apply_cookie_source(head, cookies);
 #ifdef DEBUG
     curl_setup_debug(head, "dm_probe");
 #endif
@@ -814,7 +810,7 @@ static void perform_download(Download *d) {
             hctx.has_filename = 1;
         }
     } else {
-        probe_download_head(d->url, &hctx, d->cookie_file);
+        probe_download_head(d->url, &hctx, &d->cookies);
     }
 
     if (hctx.has_filename) {
@@ -973,11 +969,7 @@ static void perform_download(Download *d) {
         curl_setup_accept_encoding(curl);
         curl_easy_setopt(curl, CURLOPT_USERAGENT,
                          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36 Edg/146.0.0.0");
-        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, ""); /* activate in-memory jar */
-        if (d->cookie_file[0]) {
-            curl_easy_setopt(curl, CURLOPT_COOKIEFILE, d->cookie_file);
-            curl_easy_setopt(curl, CURLOPT_COOKIEJAR,  d->cookie_file);
-        }
+        curl_apply_cookie_source(curl, &d->cookies);
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx_local);
 #ifdef DEBUG
@@ -1195,11 +1187,11 @@ static void sanitize_field(const char *src, char *dst, size_t dst_sz) {
    Field order (v2):
      id url output_dir filename state progress speed_bps total_bytes
      downloaded_bytes start_time end_time page_url extra_headers post_data
-     cookie_file
+     cookie_file cookie_format
    `url` is the URL actually fetched (the plugin-resolved media URL); `page_url`
    is what the user entered, kept so the resolver can re-run after a restart.
    Parsers accept the older 11/12-field layout produced by previous builds. */
-static const int DB_FIELD_COUNT = 15;
+static const int DB_FIELD_COUNT = 16;
 
 static void db_format_record(char *buf, size_t bufsz, const Download *d) {
     char s_url[4096];
@@ -1208,7 +1200,7 @@ static void db_format_record(char *buf, size_t bufsz, const Download *d) {
     char s_page_url[4096];
     char s_headers[4096];
     char s_post[4096];
-    char s_cookie[512];
+    char s_cookie[sizeof(d->cookies.path)];
 
     sanitize_field(d->url[0] ? d->url : d->original_url, s_url, sizeof(s_url));
     sanitize_field(d->output_dir, s_output_dir, sizeof(s_output_dir));
@@ -1216,15 +1208,15 @@ static void db_format_record(char *buf, size_t bufsz, const Download *d) {
     sanitize_field(d->original_url, s_page_url, sizeof(s_page_url));
     sanitize_field(d->extra_headers, s_headers, sizeof(s_headers));
     sanitize_field(d->post_data, s_post, sizeof(s_post));
-    sanitize_field(d->cookie_file, s_cookie, sizeof(s_cookie));
+    sanitize_field(d->cookies.path, s_cookie, sizeof(s_cookie));
 
     snprintf(buf, bufsz,
-             "%d\t%s\t%s\t%s\t%d\t%.2f\t%.2f\t%lld\t%lld\t%lld\t%lld\t%s\t%s\t%s\t%s",
+             "%d\t%s\t%s\t%s\t%d\t%.2f\t%.2f\t%lld\t%lld\t%lld\t%lld\t%s\t%s\t%s\t%s\t%d",
              d->status.id, s_url, s_output_dir, s_filename,
              (int)d->status.state, d->status.progress, d->status.speed_bps,
              (long long)d->status.total_bytes, (long long)d->status.downloaded_bytes,
              (long long)d->status.start_time, (long long)d->status.end_time,
-             s_page_url, s_headers, s_post, s_cookie);
+             s_page_url, s_headers, s_post, s_cookie, (int)d->cookies.format);
 }
 
 static void db_save_and_archive(void) {
@@ -1238,7 +1230,7 @@ static void db_save_and_archive(void) {
        Windows (CRLF normalization when writing/reading in text mode). */
     FILE *f_db = fopen_utf8(DB_PATH ".tmp", "w");
     gzFile f_gz;
-    char record[12288];
+    char record[20480];
 
     if (!f_db) return;
     f_gz = gzopen(ARCHIVE_PATH ".tmp", "wb");
@@ -1447,8 +1439,12 @@ static void db_load_file(FILE *f, long skip_lines) {
             d->post_data[sizeof(d->post_data)-1] = '\0';
         }
         if (fields[14]) {
-            strncpy(d->cookie_file, fields[14], sizeof(d->cookie_file)-1);
-            d->cookie_file[sizeof(d->cookie_file)-1] = '\0';
+            snprintf(d->cookies.path, sizeof(d->cookies.path), "%s", fields[14]);
+        }
+        if (fields[15]) {
+            int format = atoi(fields[15]);
+            if (format == COOKIE_EXPORT_TXT || format == COOKIE_EXPORT_JSON)
+                d->cookies.format = (CookieFormat)format;
         }
 
         /* SAFETY: Reset active states so they can be resumed. */
@@ -1888,7 +1884,7 @@ static void url_normalize(const char *src, char *dst, size_t dst_sz) {
 int download_manager_add(const char *url, const char *output_dir, DownloadMode mode,
                          const char *original_url, const char *hint_filename,
                          const char *extra_headers, const char *post_data,
-                         const char *cookie_file,
+                         const CookieSource *cookies,
                          DownloadAddResult *result)
 {
     (void)mode; /* DOWNLOAD_NOW vs DOWNLOAD_QUEUE handled via queue order */
@@ -1936,8 +1932,7 @@ int download_manager_add(const char *url, const char *output_dir, DownloadMode m
         strncpy(d->extra_headers, extra_headers, sizeof(d->extra_headers) - 1);
     if (post_data && post_data[0] != '\0')
         strncpy(d->post_data, post_data, sizeof(d->post_data) - 1);
-    if (cookie_file && cookie_file[0] != '\0')
-        strncpy(d->cookie_file, cookie_file, sizeof(d->cookie_file) - 1);
+    if (cookies) d->cookies = *cookies;
     d->status.state = DOWNLOAD_STATE_QUEUED;
     d->status.start_time = time(NULL);
     d->next = g_mgr.list;
@@ -1961,7 +1956,7 @@ int download_manager_add(const char *url, const char *output_dir, DownloadMode m
         HeaderCtx hctx;
         memset(&hctx, 0, sizeof(hctx));
         hctx.download_id = d->status.id;
-        probe_download_head(d->url, &hctx, d->cookie_file);
+        probe_download_head(d->url, &hctx, &d->cookies);
 
         ludo_mutex_lock(&g_mgr.list_mutex);
         d->has_preflight            = 1;

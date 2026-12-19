@@ -422,6 +422,7 @@ set(LUDO_SOURCES
     src/gui.c
     src/lua_engine.c
     src/http_module.c
+    src/cookie_source.c
     src/ludo_module.c
     src/zip_module.c
     src/aes128.c
@@ -534,9 +535,18 @@ endif()
 install(FILES config.ini DESTINATION .)
 install(FILES ludo_scripting.htm DESTINATION .)
 install(FILES ludo_scripting.md DESTINATION .)
+file(GLOB LUDO_PLUGIN_SCRIPTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/plugins/*.lua")
+set(LUDO_PRIVATE_PLUGIN_FILES)
+foreach(script IN LISTS LUDO_PLUGIN_SCRIPTS)
+    get_filename_component(plugin_name "${script}" NAME_WLE)
+    list(APPEND LUDO_PRIVATE_PLUGIN_FILES
+        PATTERN "${plugin_name}.txt" EXCLUDE
+        PATTERN "${plugin_name}.json" EXCLUDE)
+endforeach()
 install(DIRECTORY plugins/ DESTINATION plugins
     PATTERN "open.spotify.com.har" EXCLUDE
     PATTERN "spotify_cookie.txt" EXCLUDE
+    ${LUDO_PRIVATE_PLUGIN_FILES}
 )
 install(DIRECTORY snippets/ DESTINATION snippets)
 install(DIRECTORY lualib/ DESTINATION lualib)
@@ -551,6 +561,7 @@ set(LUDOCON_SOURCES
     src/console_log.c
     src/lua_engine.c
     src/http_module.c
+    src/cookie_source.c
     src/ludo_module.c
     src/zip_module.c
     src/aes128.c

@@ -364,6 +364,10 @@ int lua_engine_process_url_l(lua_State *L, const char *url) {
 
     for (int i = 0; i < count; i++) {
         int matches;
+        HttpCookieScope cookies = {0};
+        const CookieSource *previous = http_module_get_cookie_source(L);
+        if (previous && previous->format == COOKIE_JAR) cookies.context.source = *previous;
+        http_module_push_cookie_scope(L, &cookies);
 
         if (!load_plugin_file(L, plugins[i].path)) {
             const char *e = lua_tostring(L, -1);
@@ -372,14 +376,14 @@ int lua_engine_process_url_l(lua_State *L, const char *url) {
                      plugins[i].path, e ? e : "?");
             gui_log(LOG_ERROR, "%s", msg);
             if (lua_gettop(L) > 0) lua_pop(L, 1);
-            continue;
+            goto next_plugin;
         }
 
         /* Call plugin.validate(url) */
         lua_getfield(L, -1, "validate");
         if (!lua_isfunction(L, -1)) {
             lua_pop(L, 2); /* pop validate + plugin table */
-            continue;
+            goto next_plugin;
         }
         lua_pushstring(L, url);
         if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
@@ -390,22 +394,23 @@ int lua_engine_process_url_l(lua_State *L, const char *url) {
                      plugins[i].path, e ? e : "?");
             gui_log(LOG_ERROR, "%s", msg);
             lua_pop(L, 2); /* pop error + plugin table */
-            continue;
+            goto next_plugin;
         }
         matches = lua_toboolean(L, -1);
         lua_pop(L, 1); /* pop result */
 
         if (!matches) {
             lua_pop(L, 1); /* pop plugin table */
-            continue;
+            goto next_plugin;
         }
 
         /* Plugin matched — call plugin.process(url) */
         lua_getfield(L, -1, "process");
         if (!lua_isfunction(L, -1)) {
             lua_pop(L, 2);
-            continue;
+            goto next_plugin;
         }
+        http_module_load_plugin_cookies(L, plugins[i].path);
         lua_pushstring(L, url);
         if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
             const char *e = lua_tostring(L, -1);
@@ -415,13 +420,15 @@ int lua_engine_process_url_l(lua_State *L, const char *url) {
                      plugins[i].path, e ? e : "?");
             gui_log(LOG_ERROR, "%s", msg);
             lua_pop(L, 2);
-            continue;
+            goto next_plugin;
         }
         lua_pop(L, 1); /* pop process() return value */
         lua_pop(L, 1); /* pop plugin table */
 
         handled = 1;
-        break; /* first matching plugin wins */
+    next_plugin:
+        http_module_pop_cookie_scope(&cookies);
+        if (handled) break; /* first matching plugin wins */
     }
 
     lua_settop(L, 0); /* clean stack for next URL */
