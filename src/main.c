@@ -297,6 +297,11 @@ int main(int argc, char *argv[])
                         char next_utf8[4096];
                         if (wide_to_utf8(argv_w[i+1], next_utf8, sizeof(next_utf8))) {
                             script_path = malloc(strlen(next_utf8) + 1);
+                            if (!script_path) {
+                                fprintf(stderr, "Error: out of memory copying script path\n");
+                                LocalFree(argv_w);
+                                return 1;
+                            }
                             strcpy(script_path, next_utf8);
                         } else {
                             fprintf(stderr, "Error: failed to convert script path encoding\n");
@@ -314,12 +319,17 @@ int main(int argc, char *argv[])
                 }
             }
         }
+        LocalFree(argv_w);
     }
 #else
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--script") == 0 || strcmp(argv[i], "-s") == 0) {
             if (i + 1 < argc) {
                 script_path = malloc(strlen(argv[i+1]) + 1);
+                if (!script_path) {
+                    fprintf(stderr, "Error: out of memory copying script path\n");
+                    return 1;
+                }
                 strcpy(script_path, argv[i+1]);
             } else {
                 fprintf(stderr, "Error: --script requires a script path\n");
