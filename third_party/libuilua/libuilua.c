@@ -3,6 +3,7 @@
 #include "stb_image.h"
 
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -2036,13 +2037,14 @@ static int l_ImageAppend(lua_State *L)
 	if (!iw || !iw->img) return luaL_error(L, "invalid Image");
 	size_t pixels_len;
 	const unsigned char *raw = (const unsigned char *)luaL_checklstring(L, 2, &pixels_len);
-	int w = (int)luaL_checkinteger(L, 3);
-	int h = (int)luaL_checkinteger(L, 4);
-	if (w <= 0 || h <= 0) return luaL_error(L, "invalid image dimensions");
-	size_t expected = (size_t)(w * h * 4);
-	if (pixels_len < expected) return luaL_error(L, "pixel data too small");
-	int byteStride = w * 4;
-	uiImageAppend(iw->img, (void *)raw, w, h, byteStride);
+	lua_Integer w = luaL_checkinteger(L, 3);
+	lua_Integer h = luaL_checkinteger(L, 4);
+	if (w <= 0 || w > INT_MAX / 4 || h <= 0 || h > INT_MAX)
+		return luaL_error(L, "invalid image dimensions");
+	int byteStride = (int)w * 4;
+	if ((size_t)h > pixels_len / (size_t)byteStride)
+		return luaL_error(L, "pixel data too small");
+	uiImageAppend(iw->img, (void *)raw, (int)w, (int)h, byteStride);
 	RETURN_SELF;
 }
 
