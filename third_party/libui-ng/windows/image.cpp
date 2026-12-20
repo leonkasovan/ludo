@@ -66,7 +66,7 @@ void uiImageAppend(uiImage *i, void *pixels, int pixelWidth, int pixelHeight, in
 		formatForGDI, WICBitmapCacheOnDemand,
 		&b);
 	if (FAILED(hr)) {
-		logHRESULT(L"error calling CreateBitmap() in uiImageAppend()", hr);
+		OutputDebugStringW(L"[libui] CreateBitmap() failed in uiImageAppend()\n");
 		return;
 	}
 	r.X = 0;
@@ -75,7 +75,7 @@ void uiImageAppend(uiImage *i, void *pixels, int pixelWidth, int pixelHeight, in
 	r.Height = pixelHeight;
 	hr = b->Lock(&r, WICBitmapLockWrite, &l);
 	if (FAILED(hr)) {
-		logHRESULT(L"error calling Lock() in uiImageAppend()", hr);
+		OutputDebugStringW(L"[libui] Lock() failed in uiImageAppend()\n");
 		b->Release();
 		return;
 	}
@@ -84,7 +84,7 @@ void uiImageAppend(uiImage *i, void *pixels, int pixelWidth, int pixelHeight, in
 	// TODO can size be NULL?
 	hr = l->GetDataPointer(&size, &dipp);
 	if (FAILED(hr)) {
-		logHRESULT(L"error calling GetDataPointer() in uiImageAppend()", hr);
+		OutputDebugStringW(L"[libui] GetDataPointer() failed in uiImageAppend()\n");
 		l->Release();
 		b->Release();
 		return;
@@ -92,7 +92,7 @@ void uiImageAppend(uiImage *i, void *pixels, int pixelWidth, int pixelHeight, in
 	data = (uint8_t *) dipp;
 	hr = l->GetStride(&realStride);
 	if (FAILED(hr)) {
-		logHRESULT(L"error calling GetStride() in uiImageAppend()", hr);
+		OutputDebugStringW(L"[libui] GetStride() failed in uiImageAppend()\n");
 		l->Release();
 		b->Release();
 		return;
