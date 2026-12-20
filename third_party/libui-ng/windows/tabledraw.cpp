@@ -641,6 +641,10 @@ HRESULT uiprivTableHandleNM_CUSTOMDRAW(uiTable *t, NMLVCUSTOMDRAW *nm, LRESULT *
 	}
 
 	n = t->columns->size();
+	if (n == 0) {
+		*lResult = CDRF_DODEFAULT;
+		return S_OK;
+	}
 	b = *nm;
 	focusFirst = true;
 	for (i = 0; i < n; i++) {
