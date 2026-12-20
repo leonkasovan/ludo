@@ -802,7 +802,9 @@ int l_NewGroup(lua_State *L)
 
 int l_GroupTitle(lua_State *L)
 {
-	lua_pushstring(L, uiGroupTitle(CAST_ARG(1, Group)));
+	char *text = uiGroupTitle(CAST_ARG(1, Group));
+	lua_pushstring(L, text);
+	uiFreeText(text);
 	return 1;
 }
 
@@ -859,7 +861,9 @@ int l_NewLabel(lua_State *L)
 
 int l_LabelText(lua_State *L)
 {
-	lua_pushstring(L, uiLabelText(CAST_ARG(1, Label)));
+	char *text = uiLabelText(CAST_ARG(1, Label));
+	lua_pushstring(L, text);
+	uiFreeText(text);
 	return 1;
 }
 

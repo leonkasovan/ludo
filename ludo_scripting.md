@@ -638,8 +638,9 @@ worker thread so the GUI stays responsive. The callback fires on the main
 thread when the response arrives.
 
 > **Available in GUI builds only.** Console builds (`ludocon`) return `nil, "http.get_async requires GUI build"`.
-> The callback is **one-shot** — it fires exactly once and is automatically unregistered.
-> The Lua state that calls `http.get_async` must remain alive until the callback fires (i.e. while `ui.Main()` is running).
+> Call from a GUI-thread script, not a background URL plugin. Calls from a coroutine are allowed; the callback runs on the owning VM's main Lua thread.
+> The callback is **one-shot**. Pending callbacks are discarded when the VM closes or the GUI shuts down. Keep the VM and UI event loop running to receive the callback.
+> A full request queue raises a Lua error.
 
 **Parameters:**
 - `url` (string) — The URL to fetch.
@@ -666,14 +667,14 @@ http.get_async("https://myserver.com/image.png",
     end)
 ```
 
-### 4.2b `http.post_async(url, body, [options], callback)` → nothing
+### 4.2b `http.post_async(url, body, [options], callback)` → `true` or `false, error`
 
 Perform an asynchronous HTTP POST request. Like `http.get_async`, the request
 runs on a background worker thread so the GUI stays responsive, and the
 callback fires on the main thread when the response arrives.
 
 > **Available in GUI builds only.** Console builds (`ludocon`) return `nil, "http.post_async requires GUI build"`.
-> The callback is **one-shot**. The Lua state must remain alive until the callback fires.
+> The same GUI-thread, coroutine, and callback lifetime rules as `http.get_async` apply. A full request queue returns `false, error`.
 > Chaining multiple async calls inside their own callbacks (e.g. an LLM tool
 > loop) works naturally — each callback runs on the UI thread and may queue
 > the next request.

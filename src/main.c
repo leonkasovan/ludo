@@ -319,7 +319,7 @@ int main(int argc, char *argv[])
                 }
             }
         }
-        LocalFree(argv_w);
+        /* Keep argv_w for GUI URL dispatch or the script-mode cleanup. */
     }
 #else
     for (int i = 1; i < argc; i++) {

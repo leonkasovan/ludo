@@ -949,6 +949,14 @@ static void on_snippet_row_double_clicked(uiTable *t, int row, void *data) {
     load_snippet_into_editor(ctx, row);
 }
 
+typedef struct LuaTesterRun {
+    LudoTesterBindings bindings;
+    struct LuaTesterRun *previous;
+} LuaTesterRun;
+
+/* Active executions can nest when a script pumps the UI event loop. */
+static LuaTesterRun *active_lua_tester_run;
+
 static int destroy_http_test_window(uiWindow *w, void *data) {
     HttpTestCtx *ctx = (HttpTestCtx *)data;
 
@@ -956,8 +964,16 @@ static int destroy_http_test_window(uiWindow *w, void *data) {
     if (g_active_http_test_ctx == ctx) {
         g_active_http_test_ctx = NULL;
     }
-    if (ctx) free(ctx);
+    if (ctx) {
+        for (LuaTesterRun *run = active_lua_tester_run; run; run = run->previous) {
+            if (run->bindings.http_response_content == ctx->output_entry) {
+                run->bindings.http_response_content = NULL;
+                run->bindings.http_response_header = NULL;
+            }
+        }
+    }
     uiControlDestroy(uiControl(w));
+    free(ctx);
     return 0;
 }
 
@@ -968,6 +984,10 @@ static int destroy_lua_test_window(uiWindow *w, void *data) {
         g_active_lua_test_ctx = NULL;
     if (ctx) {
         persist_lua_test_window_state(ctx);
+        for (LuaTesterRun *run = active_lua_tester_run; run; run = run->previous) {
+            if (run->bindings.lua_output == ctx->output_entry)
+                run->bindings.lua_output = NULL;
+        }
     }
     uiControlDestroy(uiControl(w));
     if (ctx) {
@@ -1027,6 +1047,11 @@ static void http_test_on_send(uiButton *b, void *ud) {
     if (headers) uiFreeText((char *)headers);
 }
 
+static int lua_test_result_string(lua_State *L) {
+    luaL_tolstring(L, 1, NULL);
+    return 1;
+}
+
 static void lua_test_on_exec(uiButton *b, void *ud) {
     (void)b;
     LuaTestCtx *ctx = (LuaTestCtx *)ud;
@@ -1043,16 +1068,15 @@ static void lua_test_on_exec(uiButton *b, void *ud) {
     luaL_openlibs(L);
     http_module_register(L);
     ludo_module_register(L);
-    {
-        LudoTesterBindings bindings;
-        memset(&bindings, 0, sizeof(bindings));
-        bindings.lua_output = ctx->output_entry;
-        if (g_active_http_test_ctx) {
-            bindings.http_response_content = g_active_http_test_ctx->output_entry;
-            bindings.http_response_header = g_active_http_test_ctx->header_resp_entry;
-        }
-        ludo_module_set_tester_bindings(L, &bindings);
+    LuaTesterRun run = {0};
+    run.bindings.lua_output = ctx->output_entry;
+    if (g_active_http_test_ctx) {
+        run.bindings.http_response_content = g_active_http_test_ctx->output_entry;
+        run.bindings.http_response_header = g_active_http_test_ctx->header_resp_entry;
     }
+    run.previous = active_lua_tester_run;
+    active_lua_tester_run = &run;
+    ludo_module_set_tester_bindings(L, &run.bindings);
     luaL_requiref(L, "ui", luaopen_libuilua, 1);
     lua_pop(L, 1);
 
@@ -1062,46 +1086,52 @@ static void lua_test_on_exec(uiButton *b, void *ud) {
     if (res == LUA_OK) res = lua_pcall(L, 0, LUA_MULTRET, 0);
     if (res != LUA_OK) {
         const char *err = lua_tostring(L, -1);
-        gui_log(LOG_ERROR, err ? err : "(nil)");
-        append_multiline_text(ctx->output_entry, err ? err : "Lua error", 1);
-        lua_engine_close_state(L);
-        uiFreeText((char*)script);
-        return;
+        gui_log(LOG_ERROR, "%s", err ? err : "(nil)");
+        if (run.bindings.lua_output)
+            append_multiline_text(run.bindings.lua_output, err ? err : "Lua error", 1);
+        goto done;
     }
+    if (!run.bindings.lua_output) goto done;
 
     int nret = lua_gettop(L);
     char buf[8192] = {0};
     size_t offset = 0;
-    
-    for (int i = 1; i <= nret; i++) {
-        size_t len;
-        const char *s = lua_tolstring(L, i, &len);
-        if (!s) {
-            luaL_tolstring(L, i, &len);
-            s = lua_tostring(L, -1);
-            lua_pop(L, 1);
+
+    for (int i = 1; i <= nret && offset < sizeof(buf) - 1; i++) {
+        const char *s = lua_tolstring(L, i, NULL);
+        int temporary = s == NULL;
+        if (temporary) {
+            lua_pushcfunction(L, lua_test_result_string);
+            lua_pushvalue(L, i);
+            if (lua_pcall(L, 1, 1, 0) == LUA_OK)
+                s = lua_tostring(L, -1);
         }
-        if (s && offset < sizeof(buf) - 1) {
-            int written = snprintf(buf + offset, sizeof(buf) - offset, "%s%s", 
+        if (s) {
+            int written = snprintf(buf + offset, sizeof(buf) - offset, "%s%s",
                                    s, (i < nret) ? "\t" : "");
-            if (written > 0) offset += written;
+            if (written > 0) offset += (size_t)written;
         }
+        if (temporary) lua_pop(L, 1);
     }
+    uiMultilineEntry *output = run.bindings.lua_output;
+    if (!output) goto done;
     if (buf[0]) {
-        char *existing = uiMultilineEntryText(ctx->output_entry);
+        char *existing = uiMultilineEntryText(output);
         int needs_newline = existing && existing[0] != '\0';
         if (existing) uiFreeText(existing);
-        if (needs_newline) append_multiline_text(ctx->output_entry, "", 1);
-        append_multiline_text(ctx->output_entry, buf, 1);
+        if (needs_newline) append_multiline_text(output, "", 1);
+        append_multiline_text(output, buf, 1);
     } else {
-        char *existing = uiMultilineEntryText(ctx->output_entry);
+        char *existing = uiMultilineEntryText(output);
         int has_output = existing && existing[0] != '\0';
         if (existing) uiFreeText(existing);
         if (!has_output) {
-            uiMultilineEntrySetText(ctx->output_entry, "Execution finished (no output).");
+            uiMultilineEntrySetText(output, "Execution finished (no output).");
         }
     }
+done:
     lua_engine_close_state(L);
+    active_lua_tester_run = run.previous;
     uiFreeText((char*)script);
 }
 
@@ -1602,9 +1632,8 @@ static void begin_app_shutdown(void) {
 }
 
 void gui_shutdown(void) {
-    if (!g_gui.url_worker_started) return;
-
     async_http_shutdown();
+    if (!g_gui.url_worker_started) return;
     ludo_thread_join(g_gui.url_worker);
     g_gui.url_worker_started = 0;
 }
@@ -2408,16 +2437,15 @@ void gui_create(void) {
     /* Register progress callback with the download manager */
     download_manager_set_progress_cb(gui_on_progress, NULL);
 
+    async_http_init();
+
     /* Start a worker thread that feeds URLs from the queue to the Lua engine */
     if (ludo_thread_create(&g_gui.url_worker, url_worker_thread, NULL) == 0) {
         g_gui.url_worker_started = 1;
     } else {
         gui_log(LOG_ERROR, "Failed to start URL worker thread.");
     }
-    /* We intentionally don't join this thread — it exits when the queue
-       is shut down during download_manager_shutdown(). */
-
-    async_http_init();
+    /* gui_shutdown() joins this worker after the URL queue is shut down. */
     
     {
         char msg[256];

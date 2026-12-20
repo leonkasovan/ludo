@@ -844,7 +844,6 @@ typedef struct {
     HttpCookieContext cookies;
     long   timeout;
     int    callback_ref;
-    lua_State *main_L;
     unsigned main_generation;   /* state lifetime token, see track_ensure */
     int    header_count;
     char   header_keys[16][256];
@@ -852,16 +851,17 @@ typedef struct {
     int    method;              /* 0 = GET, 2 = POST */
     char  *post_data;           /* heap copy of POST body (worker frees) */
     size_t post_data_len;
+    struct AsyncHttpResult *result;
 } AsyncHttpTask;
 
-typedef struct {
+typedef struct AsyncHttpResult {
+    struct AsyncHttpResult *next;
     char       *body;
     size_t      body_len;
     long        status;
     char       *header_data;
     char        error[256];   /* non-empty when the transfer failed */
     int         callback_ref;
-    lua_State   *main_L;
     unsigned    main_generation;
     HttpCookieContext cookies;
 } AsyncHttpResult;
@@ -869,9 +869,7 @@ typedef struct {
 #define MAX_TRACKED_STATES 16
 static struct {
     lua_State *L;
-    unsigned   generation;  /* bumped on every cancel; stale results are dropped */
-    int pending;
-    int cancelled;
+    unsigned   generation;  /* identifies the VM lifetime */
 } g_async_track[MAX_TRACKED_STATES];
 
 static int track_find(lua_State *L) {
@@ -900,58 +898,28 @@ static unsigned track_ensure(lua_State *L) {
         if (g_async_track[i].L == NULL) {
             g_async_track[i].L = L;
             g_async_track[i].generation = ++g_generation_counter;
-            g_async_track[i].pending = 0;
-            g_async_track[i].cancelled = 0;
             return g_async_track[i].generation;
         }
     }
     return 0;
 }
 
-static void track_inc(lua_State *L) {
-    int i;
-    for (i = 0; i < MAX_TRACKED_STATES; i++) {
-        if (g_async_track[i].L == L) { g_async_track[i].pending++; g_async_track[i].cancelled = 0; return; }
-    }
-    for (i = 0; i < MAX_TRACKED_STATES; i++) {
-        if (g_async_track[i].L == NULL) {
-            g_async_track[i].L = L;
-            if (g_async_track[i].generation == 0) g_async_track[i].generation = 1;
-            g_async_track[i].pending = 1;
-            g_async_track[i].cancelled = 0;
-            return;
-        }
-    }
+/* Only the thread that initializes the GUI HTTP service may submit requests
+   or touch tracked VMs. Background plugin states run on their own threads. */
+static _Thread_local int async_http_owner;
+static const char async_http_closing_key;
+
+static lua_State *async_http_main_state(lua_State *L) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD);
+    lua_State *main_L = lua_tothread(L, -1);
+    lua_pop(L, 1);
+    return main_L;
 }
 
-static void track_dec(lua_State *L) {
-    int i;
-    for (i = 0; i < MAX_TRACKED_STATES; i++) {
-        if (g_async_track[i].L == L) {
-            if (g_async_track[i].pending > 0) g_async_track[i].pending--;
-            return;
-        }
-    }
-}
-
-static int track_get(lua_State *L) {
-    int i;
-    for (i = 0; i < MAX_TRACKED_STATES; i++) {
-        if (g_async_track[i].L == L) return g_async_track[i].pending;
-    }
-    return 0;
-}
-
-static void track_remove(lua_State *L) {
-    int i;
-    for (i = 0; i < MAX_TRACKED_STATES; i++) {
-        if (g_async_track[i].L == L) {
-            g_async_track[i].L = NULL;
-            g_async_track[i].pending = 0;
-            g_async_track[i].cancelled = 0;
-            return;
-        }
-    }
+static void async_http_result_free(AsyncHttpResult *result) {
+    free(result->body);
+    free(result->header_data);
+    free(result);
 }
 
 static struct {
@@ -963,23 +931,23 @@ static struct {
     int             shutdown;
     ludo_mutex_t    mutex;
     ludo_cond_t     not_empty;
-    ludo_cond_t     not_full;
+    AsyncHttpResult *result_head;
+    AsyncHttpResult *result_tail;
     ludo_thread_t   thread;
     int             running;
 } g_async;
 
 static int async_http_queue_push(AsyncHttpTask *task) {
+    /* Reading Lua options can run a metamethod that shuts down the GUI. */
+    if (!async_http_owner || !g_async.running) return 0;
+    task->result = calloc(1, sizeof(*task->result));
+    if (!task->result) return 0;
     int accepted = 0;
     ludo_mutex_lock(&g_async.mutex);
-    while (g_async.count == g_async.cap && !g_async.shutdown) {
-        ludo_cond_wait(&g_async.not_full, &g_async.mutex);
-        ludo_cond_reset(&g_async.not_full);
-    }
-    if (!g_async.shutdown) {
+    if (!g_async.shutdown && g_async.count < g_async.cap) {
         g_async.ring[g_async.tail] = *task;
         g_async.tail = (g_async.tail + 1) % g_async.cap;
         g_async.count++;
-        track_inc(task->main_L);
         ludo_cond_broadcast(&g_async.not_empty);
         accepted = 1;
     }
@@ -1000,7 +968,6 @@ static int async_http_queue_pop(AsyncHttpTask *out) {
     *out = g_async.ring[g_async.head];
     g_async.head = (g_async.head + 1) % g_async.cap;
     g_async.count--;
-    ludo_cond_broadcast(&g_async.not_full);
     ludo_mutex_unlock(&g_async.mutex);
     return 1;
 }
@@ -1014,72 +981,56 @@ static void async_http_task_clear(AsyncHttpTask *task) {
     free(task->post_data);
     task->post_data = NULL;
     task->post_data_len = 0;
+    if (task->result) async_http_result_free(task->result);
+    task->result = NULL;
 }
 
 void async_http_cancel_all_for_L(lua_State *L) {
-    if (!g_async.running) return;
+    if (!async_http_owner || !g_async.running) return;
+    lua_pushboolean(L, 1);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &async_http_closing_key);
+    int trk = track_find(L);
+    if (trk < 0) return;
+    unsigned generation = g_async_track[trk].generation;
+    /* Invalidate before lua_close. The registry refs are freed by lua_close. */
+    g_async_track[trk].L = NULL;
+    g_async_track[trk].generation = 0;
+
     ludo_mutex_lock(&g_async.mutex);
     int idx = g_async.head;
-    int i;
-    for (i = 0; i < g_async.count; i++) {
-        if (g_async.ring[idx].main_L == L) {
-            luaL_unref(L, LUA_REGISTRYINDEX, g_async.ring[idx].callback_ref);
-            g_async.ring[idx].main_L = NULL;
-            g_async.ring[idx].callback_ref = LUA_NOREF;
+    for (int i = 0; i < g_async.count; i++) {
+        if (g_async.ring[idx].main_generation == generation) {
+            g_async.ring[idx].main_generation = 0;
             async_http_task_clear(&g_async.ring[idx]);
-            track_dec(L);
         }
         idx = (idx + 1) % g_async.cap;
     }
     ludo_mutex_unlock(&g_async.mutex);
-
-    /* Mark this Lua state as cancelled so that any in-flight async results
-       delivered after we return will be silently discarded instead of trying
-       to call into a possibly-closed Lua state. */
-    int trk = track_find(L);
-    if (trk >= 0) g_async_track[trk].cancelled = 1;
-
-    /* Bump the generation so callbacks captured under the old one are
-       discarded, not delivered into a Lua state that is about to close. */
-    if (trk >= 0) {
-        g_async_track[trk].generation = ++g_generation_counter;
-        g_async_track[trk].cancelled = 1;
-    }
-
-    for (i = 0; i < 600; i++) {   /* 600 x 10ms = 6 seconds */
-        if (track_get(L) == 0) break;
-        uiMainStep(0);
-        Sleep(10);
-    }
-
-    track_remove(L);
 }
 
 static void async_http_on_main(void *data) {
-    AsyncHttpResult *r = (AsyncHttpResult *)data;
-    lua_State *L = r->main_L;
-    int trk = track_find(L);
-
-    /* Discard results whose state has been cancelled or has since been
-       recycled.  A recycled state can reuse the same lua_State address, so
-       the address alone does not prove the state is still ours; the
-       generation token does.  When tracking has been cleared the state may
-       already be freed, so it must not be dereferenced. */
-    if (trk < 0 || r->main_generation != g_async_track[trk].generation) {
-        gui_log(LOG_WARNING,
-                "[async_http] result discarded: Lua state already closed");
-        free(r->body);
-        free(r->header_data);
-        free(r);
-        return;
+    (void)data;
+    if (!async_http_owner || !g_async.running) return;
+    ludo_mutex_lock(&g_async.mutex);
+    AsyncHttpResult *r = g_async.result_head;
+    if (r) {
+        g_async.result_head = r->next;
+        if (!g_async.result_head) g_async.result_tail = NULL;
     }
-    if (g_async_track[trk].cancelled) {
-        /* Cancelled but still tracked (drain loop is running). L is valid. */
-        luaL_unref(L, LUA_REGISTRYINDEX, r->callback_ref);
-        track_dec(L);
-        free(r->body);
-        free(r->header_data);
-        free(r);
+    ludo_mutex_unlock(&g_async.mutex);
+    if (!r) return;
+
+    /* The worker never holds a Lua pointer. Only a still-live VM can claim
+       its completion, even if a later VM reuses the old state's address. */
+    lua_State *L = NULL;
+    for (int i = 0; i < MAX_TRACKED_STATES; i++) {
+        if (g_async_track[i].generation == r->main_generation) {
+            L = g_async_track[i].L;
+            break;
+        }
+    }
+    if (!L) {
+        async_http_result_free(r);
         return;
     }
 
@@ -1088,10 +1039,7 @@ static void async_http_on_main(void *data) {
 
     if (!lua_isfunction(L, -1)) {
         lua_pop(L, 1);
-        track_dec(L);
-        free(r->body);
-        free(r->header_data);
-        free(r);
+        async_http_result_free(r);
         return;
     }
 
@@ -1117,22 +1065,38 @@ static void async_http_on_main(void *data) {
         lua_pop(L, 1);
     }
 
-    track_dec(L);
-    free(r->body);
-    free(r->header_data);
-    free(r);
+    async_http_result_free(r);
+}
+
+static void async_http_publish_result(AsyncHttpTask *task) {
+    AsyncHttpResult *result = task->result;
+    task->result = NULL;
+    result->callback_ref = task->callback_ref;
+    result->main_generation = task->main_generation;
+    result->cookies = task->cookies;
+    ludo_mutex_lock(&g_async.mutex);
+    if (g_async.result_tail) g_async.result_tail->next = result;
+    else g_async.result_head = result;
+    g_async.result_tail = result;
+    ludo_mutex_unlock(&g_async.mutex);
+    uiQueueMain(async_http_on_main, NULL);
 }
 
 static void *async_http_worker(void *arg) {
     (void)arg;
     AsyncHttpTask task;
     while (async_http_queue_pop(&task)) {
-        if (task.main_L == NULL) {
+        if (task.main_generation == 0) {
             async_http_task_clear(&task);
             continue;
         }
         CURL *curl = curl_easy_init();
-        if (!curl) { async_http_task_clear(&task); continue; }
+        if (!curl) {
+            snprintf(task.result->error, sizeof(task.result->error), "curl_easy_init failed");
+            async_http_publish_result(&task);
+            async_http_task_clear(&task);
+            continue;
+        }
         curl_easy_setopt(curl, CURLOPT_SHARE, download_manager_get_share());
 
         StrBuf body_buf    = {0};
@@ -1184,29 +1148,17 @@ static void *async_http_worker(void *arg) {
 
         long http_status = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
-
-        AsyncHttpResult *result = (AsyncHttpResult *)malloc(sizeof(AsyncHttpResult));
-        if (result) {
-            memset(result, 0, sizeof(*result));
-            result->body_len    = body_buf.len;
-            result->body        = body_buf.data;
-            result->status      = (res == CURLE_OK) ? http_status : 0;
-            result->header_data = headers_buf.data;
-            if (res != CURLE_OK)
-                http_body_error_text(&body_buf, res,
-                                     result->error, sizeof(result->error));
-            result->callback_ref = task.callback_ref;
-            result->main_L      = task.main_L;
-            result->main_generation = task.main_generation;
-            result->cookies = task.cookies;
-            uiQueueMain(async_http_on_main, result);
-        } else {
-            strbuf_free(&body_buf);
-            strbuf_free(&headers_buf);
-        }
-
-        curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
+        curl_slist_free_all(headers);
+
+        AsyncHttpResult *result = task.result;
+        result->body_len    = body_buf.len;
+        result->body        = body_buf.data;
+        result->status      = (res == CURLE_OK) ? http_status : 0;
+        result->header_data = headers_buf.data;
+        if (res != CURLE_OK)
+            http_body_error_text(&body_buf, res, result->error, sizeof(result->error));
+        async_http_publish_result(&task);
         async_http_task_clear(&task);
     }
     return NULL;
@@ -1222,37 +1174,63 @@ void async_http_init(void) {
     if (!g_async.ring) return;
     ludo_mutex_init(&g_async.mutex);
     ludo_cond_init(&g_async.not_empty);
-    ludo_cond_init(&g_async.not_full);
-    if (ludo_thread_create(&g_async.thread, async_http_worker, NULL) == 0)
+    if (ludo_thread_create(&g_async.thread, async_http_worker, NULL) == 0) {
         g_async.running = 1;
+        async_http_owner = 1;
+    } else {
+        ludo_cond_destroy(&g_async.not_empty);
+        ludo_mutex_destroy(&g_async.mutex);
+        free(g_async.ring);
+        memset(&g_async, 0, sizeof(g_async));
+    }
 }
 
 void async_http_shutdown(void) {
-    if (!g_async.running) return;
+    if (!async_http_owner || !g_async.running) return;
     ludo_mutex_lock(&g_async.mutex);
     g_async.shutdown = 1;
+    while (g_async.count > 0) {
+        async_http_task_clear(&g_async.ring[g_async.head]);
+        g_async.head = (g_async.head + 1) % g_async.cap;
+        g_async.count--;
+    }
     ludo_cond_broadcast(&g_async.not_empty);
-    ludo_cond_broadcast(&g_async.not_full);
     ludo_mutex_unlock(&g_async.mutex);
     ludo_thread_join(g_async.thread);
-    g_async.running = 0;
+    async_http_owner = 0;
 
+    /* The event loop may already have stopped. Queued UI notifications carry
+       no heap pointers, so we can reclaim every undelivered result here. */
+    while (g_async.result_head) {
+        AsyncHttpResult *result = g_async.result_head;
+        g_async.result_head = result->next;
+        async_http_result_free(result);
+    }
     ludo_cond_destroy(&g_async.not_empty);
-    ludo_cond_destroy(&g_async.not_full);
     ludo_mutex_destroy(&g_async.mutex);
     free(g_async.ring);
     memset(&g_async, 0, sizeof(g_async));
+    memset(g_async_track, 0, sizeof(g_async_track));
 }
 
-static void async_http_ensure_init(void) {
-    if (!g_async.running) async_http_init();
+static unsigned async_http_submission_generation(lua_State *L) {
+    if (!async_http_owner || !g_async.running)
+        return luaL_error(L, "async HTTP requires a running service on the GUI thread");
+    lua_rawgetp(L, LUA_REGISTRYINDEX, &async_http_closing_key);
+    int closing = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    if (closing) return luaL_error(L, "async HTTP is unavailable while Lua is closing");
+    lua_State *main_L = async_http_main_state(L);
+    unsigned generation = main_L ? track_ensure(main_L) : 0;
+    if (!generation) return luaL_error(L, "async HTTP could not track the Lua VM");
+    return generation;
 }
 
 static int lua_http_get_async(lua_State *L) {
     const char *url = luaL_checkstring(L, 1);
     int opts_idx = lua_istable(L, 2) ? 2 : 0;
     luaL_checktype(L, 3, LUA_TFUNCTION);
-    async_http_ensure_init();
+    unsigned generation = async_http_submission_generation(L);
 
     lua_pushvalue(L, 3);
     int cb_ref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -1261,15 +1239,7 @@ static int lua_http_get_async(lua_State *L) {
     memset(&task, 0, sizeof(task));
     strncpy(task.url, url, sizeof(task.url) - 1);
     task.callback_ref = cb_ref;
-    task.main_L = L;
-    task.main_generation = track_ensure(L);
-    if (task.main_generation == 0) {
-        /* No tracking slot: fail closed rather than queue a callback that can
-           never be validated against the state's lifetime. */
-        luaL_unref(L, LUA_REGISTRYINDEX, cb_ref);
-        return luaL_error(L, "http.get_async: too many Lua states with pending "
-                             "async requests");
-    }
+    task.main_generation = generation;
     task.timeout = 30;
 
     if (opts_idx) {
@@ -1311,6 +1281,7 @@ static int lua_http_get_async(lua_State *L) {
     if (!async_http_queue_push(&task)) {
         async_http_task_clear(&task);
         luaL_unref(L, LUA_REGISTRYINDEX, cb_ref);
+        return luaL_error(L, "http.get_async: could not queue request");
     }
     return 0;
 }
@@ -1333,7 +1304,7 @@ static int lua_http_post_async(lua_State *L) {
         cb_idx = 3;
     }
     luaL_checktype(L, cb_idx, LUA_TFUNCTION);
-    async_http_ensure_init();
+    unsigned generation = async_http_submission_generation(L);
 
     lua_pushvalue(L, cb_idx);
     int cb_ref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -1342,15 +1313,7 @@ static int lua_http_post_async(lua_State *L) {
     memset(&task, 0, sizeof(task));
     strncpy(task.url, url, sizeof(task.url) - 1);
     task.callback_ref = cb_ref;
-    task.main_L = L;
-    task.main_generation = track_ensure(L);
-    if (task.main_generation == 0) {
-        /* No tracking slot: fail closed rather than queue a callback that can
-           never be validated against the state's lifetime. */
-        luaL_unref(L, LUA_REGISTRYINDEX, cb_ref);
-        return luaL_error(L, "http.post_async: too many Lua states with pending "
-                             "async requests");
-    }
+    task.main_generation = generation;
     task.timeout = 30;
     task.method = 2;
 
@@ -1401,7 +1364,7 @@ static int lua_http_post_async(lua_State *L) {
         async_http_task_clear(&task);
         luaL_unref(L, LUA_REGISTRYINDEX, cb_ref);
         lua_pushboolean(L, 0);
-        lua_pushliteral(L, "HTTP async queue is full or shutting down");
+        lua_pushliteral(L, "http.post_async: could not queue request");
         return 2;
     }
     lua_pushboolean(L, 1);

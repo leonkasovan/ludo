@@ -112,7 +112,7 @@ static LudoTesterBindings *get_tester_bindings(lua_State *L) {
 
     lua_pushlightuserdata(L, (void *)&ludo_tester_bindings_key);
     lua_gettable(L, LUA_REGISTRYINDEX);
-    bindings = (LudoTesterBindings *)lua_touserdata(L, -1);
+    bindings = lua_islightuserdata(L, -1) ? lua_touserdata(L, -1) : NULL;
     lua_pop(L, 1);
     return bindings;
 }
@@ -178,14 +178,15 @@ static int lua_ludo_lua_tester_println(lua_State *L) {
 
     msg = luaL_tolstring(L, 1, &len);
     (void)len;
-    append_multiline_output(entry, msg ? msg : "", 1);
+    if (bindings->lua_output)
+        append_multiline_output(bindings->lua_output, msg ? msg : "", 1);
     lua_pop(L, 1);
     return 0;
 }
 
 static int lua_ludo_lua_tester_printf(lua_State *L) {
     LudoTesterBindings *bindings = get_tester_bindings(L);
-    uiMultilineEntry *entry = require_tester_entry(
+    require_tester_entry(
         L,
         bindings ? bindings->lua_output : NULL,
         "ludo.lua_tester.printf()"
@@ -202,7 +203,8 @@ static int lua_ludo_lua_tester_printf(lua_State *L) {
     }
 
     msg = lua_tostring(L, -1);
-    append_multiline_output(entry, msg ? msg : "", 0);
+    if (bindings->lua_output)
+        append_multiline_output(bindings->lua_output, msg ? msg : "", 0);
     lua_pop(L, 1);
     return 0;
 }
@@ -395,19 +397,11 @@ void ludo_module_register(lua_State *L) {
     lua_setglobal(L, "ludo");
 }
 
-void ludo_module_set_tester_bindings(lua_State *L, const LudoTesterBindings *bindings) {
-    if (!bindings) {
-        lua_pushlightuserdata(L, (void *)&ludo_tester_bindings_key);
-        lua_pushnil(L);
-        lua_settable(L, LUA_REGISTRYINDEX);
-        return;
-    }
-    LudoTesterBindings *stored = (LudoTesterBindings *)lua_newuserdata(L, sizeof(*stored));
-    *stored = *bindings;
+void ludo_module_set_tester_bindings(lua_State *L, LudoTesterBindings *bindings) {
     lua_pushlightuserdata(L, (void *)&ludo_tester_bindings_key);
-    lua_pushvalue(L, -2);
-    lua_settable(L, LUA_REGISTRYINDEX);
-    lua_pop(L, 1);
+    if (bindings) lua_pushlightuserdata(L, bindings);
+    else lua_pushnil(L);
+    lua_rawset(L, LUA_REGISTRYINDEX);
 }
 
 void ludo_module_set_current_source_url(lua_State *L, const char *url) {

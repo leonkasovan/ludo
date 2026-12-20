@@ -28,7 +28,8 @@ typedef struct {
  *   dir = ludo.getOutputDirectory()
  */
 void ludo_module_register(lua_State *L);
-void ludo_module_set_tester_bindings(lua_State *L, const LudoTesterBindings *bindings);
+/* The caller keeps bindings alive until the Lua state is closed. */
+void ludo_module_set_tester_bindings(lua_State *L, LudoTesterBindings *bindings);
 void ludo_module_set_current_source_url(lua_State *L, const char *url);
 
 #endif /* LUDO_MODULE_H */
