@@ -56,19 +56,25 @@ int l_gc(lua_State *L);
 /* --- window tracker for app-shutdown cleanup ---------------------- */
 
 #define MAX_TRACKED_WINDOWS 64
-static uiWindow *g_tracked_windows[MAX_TRACKED_WINDOWS];
+static struct {
+	struct wrap *wrapper;
+	const void *registry;
+} g_tracked_windows[MAX_TRACKED_WINDOWS];
 static int g_tracked_window_count = 0;
+static const char window_registry_key;
 
-static void tracked_window_add(uiWindow *w)
+static void tracked_window_add(lua_State *L, struct wrap *w)
 {
-	if (g_tracked_window_count < MAX_TRACKED_WINDOWS)
-		g_tracked_windows[g_tracked_window_count++] = w;
+	g_tracked_windows[g_tracked_window_count].wrapper = w;
+	g_tracked_windows[g_tracked_window_count].registry = lua_topointer(L, LUA_REGISTRYINDEX);
+	g_tracked_window_count++;
 }
 
-static void tracked_window_remove(uiWindow *w)
+static void tracked_window_remove(uiControl *control)
 {
 	for (int i = 0; i < g_tracked_window_count; i++) {
-		if (g_tracked_windows[i] == w) {
+		if (g_tracked_windows[i].wrapper->control == control) {
+			g_tracked_windows[i].wrapper->control = NULL;
 			g_tracked_windows[i] = g_tracked_windows[--g_tracked_window_count];
 			return;
 		}
@@ -78,8 +84,27 @@ static void tracked_window_remove(uiWindow *w)
 void libuilua_destroy_all_windows(void)
 {
 	while (g_tracked_window_count > 0) {
-		uiWindow *w = g_tracked_windows[--g_tracked_window_count];
-		uiControlDestroy(uiControl(w));
+		struct wrap *w = g_tracked_windows[--g_tracked_window_count].wrapper;
+		uiControl *control = w->control;
+		w->control = NULL;
+		uiControlDestroy(control);
+	}
+}
+
+void libuilua_destroy_state_windows(lua_State *L)
+{
+	lua_rawgetp(L, LUA_REGISTRYINDEX, &window_registry_key);
+	int has_windows = lua_toboolean(L, -1);
+	lua_pop(L, 1);
+	if (!has_windows)
+		return;
+	const void *registry = lua_topointer(L, LUA_REGISTRYINDEX);
+	for (int i = g_tracked_window_count - 1; i >= 0; i--) {
+		if (g_tracked_windows[i].registry == registry) {
+			uiControl *control = g_tracked_windows[i].wrapper->control;
+			tracked_window_remove(control);
+			uiControlDestroy(control);
+		}
 	}
 }
 
@@ -89,8 +114,7 @@ void libuilua_request_close_all_windows(void)
 		g_tracked_window_count);
 #ifdef _WIN32
 	for (int i = g_tracked_window_count - 1; i >= 0; i--) {
-		uiWindow *w = g_tracked_windows[i];
-		HWND hwnd = (HWND)uiControlHandle(uiControl(w));
+		HWND hwnd = (HWND)uiControlHandle(g_tracked_windows[i].wrapper->control);
 		fprintf(stderr, "[libuilua]   posting WM_CLOSE to hwnd=%p\n", (void *)hwnd);
 		PostMessageW(hwnd, WM_CLOSE, 0, 0);
 	}
@@ -582,9 +606,14 @@ int l_ControlEnabled(lua_State *L)
 
 int l_ControlDestroy(lua_State *L)
 {
-	tracked_window_remove((uiWindow *)CAST_ARG(1, Control));
-	clear_callback_data(L, CAST_ARG(1, Control));
-	uiControlDestroy(CAST_ARG(1, Control));
+	struct wrap *w = lua_touserdata(L, 1);
+	uiControl *control = w->control;
+	if (control == NULL)
+		return 0;
+	tracked_window_remove(control);
+	clear_callback_data(L, control);
+	w->control = NULL;
+	uiControlDestroy(control);
 	return 0;
 }
 
@@ -1286,7 +1315,7 @@ static int on_window_closing_default(uiWindow *w, void *data)
 	(void)data;
 	fprintf(stderr, "[libuilua] on_window_closing_default: hwnd=%p\n",
 		(void *)uiControlHandle(uiControl(w)));
-	tracked_window_remove(w);
+	tracked_window_remove(uiControl(w));
 	uiControlDestroy(uiControl(w));
 	return 0;
 }
@@ -1300,7 +1329,7 @@ static int on_window_closing_lua(uiWindow *w, void *data)
 
 	if(should_close) {
 		fprintf(stderr, "[libuilua]   should_close=true, removing and destroying\n");
-		tracked_window_remove(w);
+		tracked_window_remove(uiControl(w));
 		clear_callback_data(L, w);
 		uiControlDestroy(uiControl(w));
 	}
@@ -1322,33 +1351,32 @@ static int on_window_closing_lua(uiWindow *w, void *data)
  */
 int l_gc(lua_State *L)
 {
-	uiControl *control = CAST_ARG(1, Control);
-	fprintf(stderr, "[libuilua] l_gc: control=%p parent=%p tracked=%d\n",
-		(void *)control, uiControlParent(control), g_tracked_window_count);
+	struct wrap *w = lua_touserdata(L, 1);
 
 	/* Only clean up top-level windows that are still in the tracker.
 	 * Child controls (buttons, entries, etc.) are recursively destroyed
-	 * by the parent's uiControlDestroy and appear here with a dangling
-	 * parent=NULL — those must be skipped to avoid double-free. */
-	if (uiControlParent(control) == NULL) {
-		for (int i = 0; i < g_tracked_window_count; i++) {
-			if (g_tracked_windows[i] == (uiWindow *)control) {
-				fprintf(stderr, "[libuilua] l_gc: destroying tracked window hwnd=%p\n",
-					(void *)uiControlHandle(control));
-				tracked_window_remove((uiWindow *)control);
-				clear_callback_data(L, control);
-				uiControlDestroy(control);
-				break;
-			}
+	 * by the parent's uiControlDestroy, so their pointers may already
+	 * be dangling when Lua runs this finalizer. */
+	for (int i = 0; i < g_tracked_window_count; i++) {
+		if (g_tracked_windows[i].wrapper == w) {
+			uiControl *control = w->control;
+			fprintf(stderr, "[libuilua] l_gc: destroying tracked window hwnd=%p\n",
+				(void *)uiControlHandle(control));
+			tracked_window_remove(control);
+			clear_callback_data(L, control);
+			uiControlDestroy(control);
+			break;
 		}
-	} else {
-		fprintf(stderr, "[libuilua] l_gc: skipping child control (not a top-level window)\n");
 	}
 	return 0;
 }
 
 int l_NewWindow(lua_State *L)
 {
+	if (g_tracked_window_count >= MAX_TRACKED_WINDOWS)
+		return luaL_error(L, "too many open Lua windows");
+	lua_pushboolean(L, 1);
+	lua_rawsetp(L, LUA_REGISTRYINDEX, &window_registry_key);
 	uiWindow *window = uiNewWindow(
 		luaL_checkstring(L, 1),
 		luaL_checknumber(L, 2),
@@ -1356,7 +1384,7 @@ int l_NewWindow(lua_State *L)
 		lua_toboolean(L, 4)
 	);
 	CREATE_OBJECT(Window, window);
-	tracked_window_add(window);
+	tracked_window_add(L, w);
 	uiWindowOnClosing(window, on_window_closing_default, NULL);
 	return 1;
 }

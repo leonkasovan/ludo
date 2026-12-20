@@ -148,6 +148,7 @@ void lua_engine_close_state(lua_State *L) {
        VM disappears; otherwise a late completion could call into freed Lua
        memory. */
     async_http_cancel_all_for_L(L);
+    libuilua_destroy_state_windows(L);
 #endif
     lua_close(L);
 }
@@ -258,10 +259,10 @@ void lua_engine_load_plugins(const char *plugin_dir) {
         check_L = create_lua_state();
         if (!check_L) continue;
         if (!plugin_check_contract(check_L, utf8_path)) {
-            lua_close(check_L);
+            lua_engine_close_state(check_L);
             continue;
         }
-        lua_close(check_L);
+        lua_engine_close_state(check_L);
 
         if (local_count < MAX_PLUGINS) {
             strncpy(local_list[local_count].path, utf8_path, sizeof(local_list[local_count].path) - 1);
@@ -300,10 +301,10 @@ void lua_engine_load_plugins(const char *plugin_dir) {
         check_L = create_lua_state();
         if (!check_L) continue;
         if (!plugin_check_contract(check_L, path)) {
-            lua_close(check_L);
+            lua_engine_close_state(check_L);
             continue;
         }
-        lua_close(check_L);
+        lua_engine_close_state(check_L);
 
         if (local_count < MAX_PLUGINS) {
             strncpy(local_list[local_count].path, path, sizeof(local_list[local_count].path) - 1);
@@ -563,7 +564,7 @@ int lua_engine_run_script(const char *path) {
     if (lua_loadfile_utf8(L, path) != LUA_OK) {
         const char *e = lua_tostring(L, -1);
         gui_log(LOG_ERROR, "[lua_engine] load error %s: %s", path, e ? e : "?");
-        lua_close(L);
+        lua_engine_close_state(L);
         return 0;
     }
 
@@ -572,20 +573,13 @@ int lua_engine_run_script(const char *path) {
     if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
         const char *e = lua_tostring(L, -1);
         gui_log(LOG_ERROR, "[lua_engine] exec error %s: %s", path, e ? e : "?");
-#ifndef BUILD_CONSOLE
-        async_http_cancel_all_for_L(L);
-#endif
-        lua_close(L);
+        lua_engine_close_state(L);
         return 0;
     }
     gui_log(LOG_INFO, "[lua_engine] run_script: lua_pcall returned");
 
-#ifndef BUILD_CONSOLE
-    async_http_cancel_all_for_L(L);
-#endif
-
     gui_log(LOG_INFO, "[lua_engine] run_script: calling lua_close");
-    lua_close(L);
+    lua_engine_close_state(L);
     gui_log(LOG_INFO, "[lua_engine] run_script: exit");
     return 1;
 }

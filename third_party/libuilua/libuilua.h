@@ -11,6 +11,9 @@ int luaopen_libuilua(lua_State *L);
    main window. */
 void libuilua_destroy_all_windows(void);
 
+/* Destroys this state's windows before Lua finalizes their resources. */
+void libuilua_destroy_state_windows(lua_State *L);
+
 /* Posts WM_CLOSE to all tracked windows so their OnClosing handlers fire,
    allowing Lua tool scripts to break out of their event loops. */
 void libuilua_request_close_all_windows(void);
