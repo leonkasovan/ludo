@@ -13,12 +13,14 @@
 #include "ui.h"
 #include "version.h"
 #include "dm_log.h"
+#include <curl/curl.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <ctype.h>
+#include <stdatomic.h>
 
 #if defined(__linux__) || defined(__unix__)
 #include <gtk/gtk.h>
@@ -32,9 +34,13 @@ extern char **environ;
 
 #ifdef _WIN32
 #include <windows.h>
+#include <commctrl.h>
 #include <shellapi.h>
+#include "ui_windows.h"
 
 #define IDI_APP_ICON 101
+
+static void set_toolbar_button_icon(uiButton *button, const char *icon);
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -44,6 +50,8 @@ extern char **environ;
 #define DOWNLOAD_ROWS_INITIAL 64
 
 #define ICON_ADD      "add.png"
+#define ICON_MINUS    "minus.png"
+#define ICON_COPY     "copy.png"
 #define ICON_PAUSE    "pause.png"
 #define ICON_RESUME   "resume.png"
 #define ICON_REMOVE   "remove.png"
@@ -378,7 +386,9 @@ static struct {
     uiButton        *tb_lua;
     uiButton        *tb_about;
     uiBox           *downloads_box; /* vbox; one row per download       */
-    uiMultilineEntry *log_view;
+    uiTable         *log_table;
+    uiTableModel    *log_model;
+    uiButton        *log_copy;
 
     DownloadRow     *rows;
     int              row_count;
@@ -588,38 +598,8 @@ static void *url_worker_thread(void *arg) {
     return NULL;
 }
 
-/* Auto-size table columns based on content (simple char-count heuristic) */
-/* Window position/size changed handler — recompute column widths */
-/* When the main window gains focus, check clipboard for a URL and paste it into the URL entry
-   if the entry is currently empty. Only implemented on Windows for now. */
-static void on_main_window_focus_changed(uiWindow *w, void *data) {
-    (void)w; (void)data;
-    /* Only act when window is focused */
-    if (!uiWindowFocused(g_gui.window)) return;
-
-    /* Paste from clipboard if it contains a valid URL */
-    /* This uses the shared helper below. */
-    /* Note: helper will re-check entry emptiness to avoid race conditions. */
-    extern void paste_clipboard_url_if_valid(void);
-    paste_clipboard_url_if_valid();
-}
-
-/* Simple URL validator used before pasting clipboard contents. */
-static int is_valid_url(const char *s) {
-    if (!s) return 0;
-    while (*s && isspace((unsigned char)*s)) s++;
-    if (strncmp(s, "http://", 7) == 0) s += 7;
-    else if (strncmp(s, "https://", 8) == 0) s += 8;
-    else return 0;
-    /* Reject whitespace including CR which may be present on Windows clipboard */
-    if (strchr(s, ' ') || strchr(s, '\t') || strchr(s, '\r') || strchr(s, '\n')) return 0;
-    if (!strchr(s, '.')) return 0;
-    if (strlen(s) < 3) return 0;
-    return 1;
-}
-
 /* Helper function to get clipboard text */
-char *get_clipboard_text(void) {
+static char *get_clipboard_text(void) {
     char *clipboard_text = NULL;
 #ifdef _WIN32
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT) && !IsClipboardFormatAvailable(CF_TEXT)) return NULL;
@@ -653,7 +633,7 @@ char *get_clipboard_text(void) {
     return clipboard_text;
 }
 
-void free_clipboard_text(char *text) {
+static void free_clipboard_text(char *text) {
 #ifdef _WIN32
     free(text);
 #elif defined(__linux__) || defined(__unix__)
@@ -661,78 +641,347 @@ void free_clipboard_text(char *text) {
 #endif
 }
 
-void paste_clipboard_url_if_valid(void) {
-    if (!g_gui.url_entry) return;
-
-    char *clipboard_text = get_clipboard_text();
-    if (!clipboard_text) return;
-
-    /* Use only up to the first newline and trim whitespace. */
-    char *line_end = strchr(clipboard_text, '\n');
-    if (line_end) *line_end = '\0';
-
-    /* Trim leading whitespace */
-    char *s = clipboard_text;
-    while (*s && isspace((unsigned char)*s)) s++;
-
-    /* Trim trailing whitespace (in-place) */
-    size_t slen = strlen(s);
-    while (slen > 0 && isspace((unsigned char)s[slen - 1])) { s[slen - 1] = '\0'; slen--; }
-
-    if (s[0] != '\0' && is_valid_url(s)) {
-        uiEntrySetText(g_gui.url_entry, s);
+static int set_clipboard_text(const char *text) {
+#ifdef _WIN32
+    wchar_t *wide = utf8_to_wide_dup(text);
+    if (!wide) return 0;
+    size_t length = wcslen(wide);
+    size_t extra = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (wide[i] == L'\n' && (!i || wide[i - 1] != L'\r')) extra++;
     }
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (length + extra + 1) * sizeof(*wide));
+    wchar_t *buffer = memory ? GlobalLock(memory) : NULL;
+    if (!buffer) {
+        if (memory) GlobalFree(memory);
+        free(wide);
+        return 0;
+    }
+    for (size_t i = 0; i < length; i++) {
+        if (wide[i] == L'\n' && (!i || wide[i - 1] != L'\r')) *buffer++ = L'\r';
+        *buffer++ = wide[i];
+    }
+    *buffer = L'\0';
+    GlobalUnlock(memory);
+    free(wide);
 
-    free_clipboard_text(clipboard_text);
+    int copied = 0;
+    HWND owner = (HWND)uiControlHandle(uiControl(g_gui.window));
+    if (OpenClipboard(owner)) {
+        copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory) != NULL;
+        CloseClipboard();
+    }
+    if (!copied) GlobalFree(memory);
+    return copied;
+#elif defined(__APPLE__)
+    FILE *clipboard = popen("/usr/bin/pbcopy", "w");
+    if (!clipboard) return 0;
+    int written = fputs(text, clipboard) != EOF;
+    return pclose(clipboard) == 0 && written;
+#elif defined(__linux__) || defined(__unix__)
+    GtkClipboard *clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    gtk_clipboard_set_text(clipboard, text, -1);
+    gtk_clipboard_set_can_store(clipboard, NULL, 0);
+    gtk_clipboard_store(clipboard);
+    return 1;
+#else
+    (void)text;
+    return 0;
+#endif
 }
+
+typedef struct {
+    char **items;
+    size_t count;
+} UrlList;
+
+static int url_list_contains(const UrlList *list, const char *url) {
+    for (size_t i = 0; i < list->count; i++) {
+        if (strcmp(list->items[i], url) == 0) return 1;
+    }
+    return 0;
+}
+
+/* The list borrows the trimmed lines from text, which must outlive it. */
+static int collect_http_urls(char *text, UrlList *list) {
+    if (!text || !*text) return 1;
+    CURLU *parsed = curl_url();
+    if (!parsed) return 0;
+    size_t capacity = 0;
+    int ok = 1;
+
+    for (char *line = text; line && *line;) {
+        char *next = strpbrk(line, "\r\n");
+        if (next) *next++ = '\0';
+        char *url = line;
+        line = next;
+        while (line && (*line == '\r' || *line == '\n')) line++;
+        while (isspace((unsigned char)*url)) url++;
+        char *end = url + strlen(url);
+        while (end > url && isspace((unsigned char)end[-1])) *--end = '\0';
+
+        /* Keep the address intact. Existing HTTP handlers expect a lowercase scheme. */
+        size_t letters = strcspn(url, ":");
+        if ((letters != 4 && letters != 5) || strncmp(url + letters, "://", 3) != 0) continue;
+        for (size_t i = 0; i < letters; i++) url[i] = (char)tolower((unsigned char)url[i]);
+        if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) continue;
+        if (curl_url_set(parsed, CURLUPART_URL, url, 0) != CURLUE_OK || url_list_contains(list, url)) continue;
+
+        if (list->count == capacity) {
+            size_t grown_capacity = capacity ? capacity * 2 : 8;
+            char **grown = realloc(list->items, grown_capacity * sizeof(*grown));
+            if (!grown) {
+                ok = 0;
+                break;
+            }
+            list->items = grown;
+            capacity = grown_capacity;
+        }
+        list->items[list->count++] = url;
+    }
+    curl_url_cleanup(parsed);
+    return ok;
+}
+
+static void paste_clipboard_url_if_empty(void) {
+    char *draft = uiEntryText(g_gui.url_entry);
+    int empty = draft && !*draft;
+    if (draft) uiFreeText(draft);
+    if (!empty) return;
+
+    char *text = get_clipboard_text();
+    UrlList urls = {0};
+    if (collect_http_urls(text, &urls) && urls.count)
+        uiEntrySetText(g_gui.url_entry, urls.items[0]);
+    free(urls.items);
+    free_clipboard_text(text);
+}
+
+static void on_clipboard_window_focus_changed(uiWindow *w, void *data) {
+    (void)data;
+    if (uiWindowFocused(w) && !g_gui.shutdown_requested) paste_clipboard_url_if_empty();
+}
+
+#ifdef _WIN32
+static LRESULT CALLBACK clipboard_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
+                                              UINT_PTR id, DWORD_PTR data) {
+    (void)data;
+    if (message == WM_CLIPBOARDUPDATE && !g_gui.shutdown_requested && uiWindowFocused(g_gui.window)) {
+        paste_clipboard_url_if_empty();
+    } else if (message == WM_NCDESTROY) {
+        RemoveClipboardFormatListener(hwnd);
+        RemoveWindowSubclass(hwnd, clipboard_window_proc, id);
+    }
+    return DefSubclassProc(hwnd, message, wparam, lparam);
+}
+#endif
 
 /* ------------------------------------------------------------------ */
 /* uiQueueMain helpers                                                  */
 /* ------------------------------------------------------------------ */
 
-typedef struct { LogLevel level; char msg[1024]; } LogPkt;
+enum { LOG_TIME_COL, LOG_LEVEL_COL, LOG_MESSAGE_COL, LOG_COLOR_COL, LOG_BACKGROUND_COL, LOG_COLUMN_COUNT };
+#define ACTIVITY_LOG_CAPACITY 1000
+
+typedef struct { time_t when; LogLevel level; char msg[1024]; } ActivityEntry;
+typedef struct LogPkt { ActivityEntry entry; struct LogPkt *next; } LogPkt;
+
+static ActivityEntry activity_entries[ACTIVITY_LOG_CAPACITY];
+static int activity_first, activity_count;
+static LogPkt *activity_pending, *activity_tail;
+static atomic_flag activity_lock = ATOMIC_FLAG_INIT;
+static int activity_accepting;
+
+static const char *activity_level_label(LogLevel level) {
+    switch (level) {
+        case LOG_SUCCESS: return "Success";
+        case LOG_WARNING: return "Warning";
+        case LOG_ERROR: return "Error";
+        default: return "Info";
+    }
+}
+
+static int activity_num_columns(uiTableModelHandler *handler, uiTableModel *model) {
+    (void)handler; (void)model;
+    return LOG_COLUMN_COUNT;
+}
+
+static uiTableValueType activity_column_type(uiTableModelHandler *handler, uiTableModel *model, int column) {
+    (void)handler; (void)model;
+    return column == LOG_COLOR_COL || column == LOG_BACKGROUND_COL ? uiTableValueTypeColor : uiTableValueTypeString;
+}
+
+static int activity_num_rows(uiTableModelHandler *handler, uiTableModel *model) {
+    (void)handler; (void)model;
+    return activity_count;
+}
+
+static uiTableValue *activity_cell(uiTableModelHandler *handler, uiTableModel *model, int row, int column) {
+    (void)handler; (void)model;
+    const ActivityEntry *entry = &activity_entries[(activity_first + row) % ACTIVITY_LOG_CAPACITY];
+    switch (column) {
+        case LOG_TIME_COL: {
+            char stamp[9] = "";
+            struct tm *local = localtime(&entry->when);
+            if (local) strftime(stamp, sizeof(stamp), "%H:%M:%S", local);
+            return uiNewTableValueString(stamp);
+        }
+        case LOG_LEVEL_COL:
+            return uiNewTableValueString(activity_level_label(entry->level));
+        case LOG_MESSAGE_COL:
+            return uiNewTableValueString(entry->msg);
+        case LOG_COLOR_COL:
+        case LOG_BACKGROUND_COL:
+#ifdef _WIN32
+            {
+                HIGHCONTRASTW settings = { .cbSize = sizeof(settings) };
+                if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
+                    (settings.dwFlags & HCF_HIGHCONTRASTON)) return NULL;
+            }
+#endif
+            if (column == LOG_BACKGROUND_COL) {
+                switch (entry->level) {
+                    case LOG_SUCCESS: return uiNewTableValueColor(0.89, 0.97, 0.92, 1);
+                    case LOG_WARNING: return uiNewTableValueColor(1, 0.94, 0.81, 1);
+                    case LOG_ERROR: return uiNewTableValueColor(1, 0.90, 0.91, 1);
+                    default: return uiNewTableValueColor(0.91, 0.95, 1, 1);
+                }
+            }
+            if (entry->level == LOG_WARNING) return uiNewTableValueColor(0.56, 0.31, 0.02, 1);
+            if (entry->level == LOG_ERROR) return uiNewTableValueColor(0.70, 0.12, 0.16, 1);
+            return NULL;
+    }
+    return NULL;
+}
+
+static void activity_set_cell(uiTableModelHandler *handler, uiTableModel *model,
+                              int row, int column, const uiTableValue *value) {
+    (void)handler; (void)model; (void)row; (void)column; (void)value;
+}
+
+static uiTableModelHandler activity_handler = {
+    activity_num_columns, activity_column_type, activity_num_rows, activity_cell, activity_set_cell
+};
+
+static void activity_show_latest(void) {
+#ifdef _WIN32
+    if (activity_count && uiControlVisible(uiControl(g_gui.log_table))) {
+        HWND hwnd = (HWND)uiControlHandle(uiControl(g_gui.log_table));
+        ListView_EnsureVisible(hwnd, activity_count - 1, FALSE);
+    }
+#endif
+}
+
+static void on_activity_selection_changed(uiTable *table, void *data) {
+    (void)data;
+    if (g_gui.shutdown_requested) return;
+    uiTableSelection *selection = uiTableGetSelection(table);
+    int count = selection->NumRows;
+    uiFreeTableSelection(selection);
+    uiButtonSetText(g_gui.log_copy, count > 1 ? "Copy Messages" : "Copy Message");
+    if (count) uiControlEnable(uiControl(g_gui.log_copy));
+    else uiControlDisable(uiControl(g_gui.log_copy));
+}
+
+static void on_activity_copy(uiButton *button, void *data) {
+    (void)data;
+    uiTableSelection *selection = uiTableGetSelection(g_gui.log_table);
+    size_t capacity = 1;
+    for (int i = 0; i < selection->NumRows; i++) {
+        int row = selection->Rows[i];
+        if (row >= 0 && row < activity_count)
+            capacity += strlen(activity_entries[(activity_first + row) % ACTIVITY_LOG_CAPACITY].msg) + 1;
+    }
+    char *text = capacity > 1 ? malloc(capacity) : NULL;
+    if (text) {
+        size_t length = 0;
+        int copied_rows = 0;
+        for (int i = 0; i < selection->NumRows; i++) {
+            int row = selection->Rows[i];
+            if (row < 0 || row >= activity_count) continue;
+            const char *message = activity_entries[(activity_first + row) % ACTIVITY_LOG_CAPACITY].msg;
+            if (copied_rows++) text[length++] = '\n';
+            size_t size = strlen(message);
+            memcpy(text + length, message, size);
+            length += size;
+        }
+        text[length] = '\0';
+    }
+    uiFreeTableSelection(selection);
+    if (capacity == 1) return;
+    if (text && set_clipboard_text(text)) uiButtonSetText(button, "Copied");
+    else uiMsgBoxError(g_gui.window, "Could not copy messages", "Please try again.");
+    free(text);
+}
+
+static void on_activity_toggle(uiButton *button, void *data) {
+    (void)data;
+    if (uiControlVisible(uiControl(g_gui.log_table))) {
+        uiControlHide(uiControl(g_gui.log_table));
+        uiControlHide(uiControl(g_gui.log_copy));
+        uiButtonSetText(button, "Show Activity Log");
+#ifdef _WIN32
+        set_toolbar_button_icon(button, ICON_ADD);
+#endif
+    } else {
+        uiControlShow(uiControl(g_gui.log_table));
+        uiControlShow(uiControl(g_gui.log_copy));
+        on_activity_selection_changed(g_gui.log_table, NULL);
+        uiButtonSetText(button, "Hide Activity Log");
+#ifdef _WIN32
+        set_toolbar_button_icon(button, ICON_MINUS);
+#endif
+        activity_show_latest();
+    }
+}
+
+static LogPkt *take_activity_packets(int stop) {
+    while (atomic_flag_test_and_set(&activity_lock)) {}
+    if (stop) activity_accepting = 0;
+    LogPkt *pkt = activity_pending;
+    activity_pending = activity_tail = NULL;
+    atomic_flag_clear(&activity_lock);
+    return pkt;
+}
 
 static void log_on_main(void *data) {
-    LogPkt *pkt = (LogPkt *)data;
-
-    const char *prefix;
-    switch (pkt->level) {
-        case LOG_SUCCESS: prefix = "[SUCCESS] "; break;
-        case LOG_WARNING: prefix = "[WARNING] "; break;
-        case LOG_ERROR:   prefix = "[ERROR]  "; break;
-        default:          prefix = "[INFO] "; break;
+    (void)data;
+    LogPkt *pkt = take_activity_packets(0);
+    while (pkt) {
+        if (activity_count == ACTIVITY_LOG_CAPACITY) {
+            activity_first = (activity_first + 1) % ACTIVITY_LOG_CAPACITY;
+            activity_count--;
+            uiTableModelRowDeleted(g_gui.log_model, 0);
+        }
+        activity_entries[(activity_first + activity_count) % ACTIVITY_LOG_CAPACITY] = pkt->entry;
+        uiTableModelRowInserted(g_gui.log_model, activity_count++);
+        LogPkt *next = pkt->next;
+        free(pkt);
+        pkt = next;
     }
-
-    /* Build timestamped line */
-    time_t now = time(NULL);
-    struct tm *t = localtime(&now);
-    char line[1200];
-    snprintf(line, sizeof(line), "%02d:%02d:%02d %s%s\n",
-             t->tm_hour, t->tm_min, t->tm_sec,
-             prefix, pkt->msg);
-
-    uiMultilineEntryAppend(g_gui.log_view, line);
-    free(pkt);
+    if (g_gui.log_table && !g_gui.shutdown_requested) activity_show_latest();
 }
 
 void gui_log(LogLevel level, const char *fmt, ...) {
     LogPkt *pkt = (LogPkt *)malloc(sizeof(LogPkt));
     if (!pkt) return;
-    pkt->level = level;
+    pkt->entry.level = level;
+    pkt->entry.when = time(NULL);
+    pkt->next = NULL;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(pkt->msg, sizeof(pkt->msg), fmt, ap);
+    vsnprintf(pkt->entry.msg, sizeof(pkt->entry.msg), fmt, ap);
     va_end(ap);
-    pkt->msg[sizeof(pkt->msg) - 1] = '\0';
+    pkt->entry.msg[sizeof(pkt->entry.msg) - 1] = '\0';
 #ifdef DEBUG
     // Also log to stderr for crash diagnosis
-    fprintf(stderr, "[gui_log][%d] %s\n", (int)level, pkt->msg);
+    fprintf(stderr, "[gui_log][%d] %s\n", (int)level, pkt->entry.msg);
     fflush(stderr);
 #endif
 
     /* Build the prefix for the log file */
     const char *prefix;
-    switch (pkt->level) {
+    switch (level) {
         case LOG_SUCCESS: prefix = "[SUCCESS] "; break;
         case LOG_WARNING: prefix = "[WARNING] "; break;
         case LOG_ERROR:   prefix = "[ERROR]  "; break;
@@ -740,12 +989,18 @@ void gui_log(LogLevel level, const char *fmt, ...) {
     }
 
     /* Always persist to ludo.log; additionally mirror to the on-screen log */
-    dm_log("%s%s", prefix, pkt->msg);
-    if (g_gui.log_view) {
-        uiQueueMain(log_on_main, pkt);
-    } else {
-        free(pkt);
+    dm_log("%s%s", prefix, pkt->entry.msg);
+    while (atomic_flag_test_and_set(&activity_lock)) {}
+    int accepting = activity_accepting;
+    int schedule = accepting && !activity_pending;
+    if (accepting) {
+        if (activity_tail) activity_tail->next = pkt;
+        else activity_pending = pkt;
+        activity_tail = pkt;
     }
+    atomic_flag_clear(&activity_lock);
+    if (schedule) uiQueueMain(log_on_main, NULL);
+    if (!accepting) free(pkt);
 }
 
 static void append_multiline_text(uiMultilineEntry *entry, const char *text, int newline) {
@@ -1378,6 +1633,130 @@ static int resolve_toolbar_png_path(const char *name, char *out, size_t out_sz) 
     return 0;
 }
 
+static const uiWindowsButtonStyle primary_download_style = {
+    RGB(28, 91, 186), RGB(255, 255, 255), RGB(22, 72, 147), 7
+};
+
+static void set_toolbar_button_icon(uiButton *button, const char *icon) {
+    char path[1024];
+    uiImage *image = resolve_toolbar_png_path(icon, path, sizeof(path))
+        ? uiWindowsLoadImageFromFile(path, 18, 18, NULL) : NULL;
+    uiWindowsButtonSetImage(button, image, uiWindowsButtonImageLeft);
+    if (image) uiFreeImage(image);
+}
+
+static void style_toolbar_button(uiButton *button, const char *icon, const uiWindowsButtonStyle *style) {
+    uiWindowsButtonSetStyle(button, style);
+    set_toolbar_button_icon(button, icon);
+}
+
+static void paint_table_header_background(HDC dc, RECT rect, COLORREF color) {
+    HBRUSH brush = (HBRUSH)GetStockObject(DC_BRUSH);
+    COLORREF previous = SetDCBrushColor(dc, color);
+    FillRect(dc, &rect, brush);
+    rect.top = rect.bottom - 1;
+    SetDCBrushColor(dc, RGB(175, 193, 219));
+    FillRect(dc, &rect, brush);
+    SetDCBrushColor(dc, previous);
+}
+
+static LRESULT draw_table_header(HWND header, NMCUSTOMDRAW *draw, HFONT bold) {
+    const COLORREF background = RGB(221, 233, 249);
+    if (draw->dwDrawStage == CDDS_PREPAINT) {
+        HIGHCONTRASTW settings = { .cbSize = sizeof(settings) };
+        if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
+            (settings.dwFlags & HCF_HIGHCONTRASTON)) return CDRF_DODEFAULT;
+        return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+    }
+    if (draw->dwDrawStage == CDDS_POSTPAINT) {
+        RECT trailing, cell;
+        GetClientRect(header, &trailing);
+        int count = Header_GetItemCount(header);
+        int last = count > 0 ? Header_OrderToIndex(header, count - 1) : -1;
+        if (last >= 0 && Header_GetItemRect(header, last, &cell) && cell.right > trailing.left)
+            trailing.left = cell.right;
+        if (trailing.left < trailing.right) paint_table_header_background(draw->hdc, trailing, background);
+        return CDRF_DODEFAULT;
+    }
+    if (draw->dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+
+    WCHAR title[256] = L"";
+    HDITEMW item = { .mask = HDI_TEXT | HDI_FORMAT, .pszText = title, .cchTextMax = ARRAYSIZE(title) };
+    if (!SendMessageW(header, HDM_GETITEMW, draw->dwItemSpec, (LPARAM)&item)) return CDRF_DODEFAULT;
+
+    HDC dc = draw->hdc;
+    int saved = SaveDC(dc);
+    if (!saved) return CDRF_DODEFAULT;
+    RECT rect = draw->rc;
+    IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
+    COLORREF color = background;
+    if (draw->uItemState & CDIS_SELECTED) color = RGB(190, 213, 244);
+    else if (draw->uItemState & CDIS_HOT) color = RGB(207, 225, 249);
+    paint_table_header_background(dc, rect, color);
+    RECT divider = rect;
+    divider.left = divider.right - 1;
+    SetDCBrushColor(dc, RGB(175, 193, 219));
+    FillRect(dc, &divider, (HBRUSH)GetStockObject(DC_BRUSH));
+
+    int padding = MulDiv(7, GetDeviceCaps(dc, LOGPIXELSX), 96);
+    rect.left += padding;
+    rect.right -= padding;
+    COLORREF foreground = RGB(36, 57, 87);
+    if ((item.fmt & (HDF_SORTUP | HDF_SORTDOWN)) && rect.right - rect.left >= 10) {
+        int x = rect.right - 4;
+        int y = (rect.top + rect.bottom) / 2;
+        int direction = (item.fmt & HDF_SORTUP) ? 1 : -1;
+        POINT points[] = { {x - 4, y + 2 * direction}, {x + 4, y + 2 * direction}, {x, y - 3 * direction} };
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        SetDCBrushColor(dc, foreground);
+        Polygon(dc, points, ARRAYSIZE(points));
+        rect.right -= 11;
+    }
+    if (bold) SelectObject(dc, bold);
+    SetTextColor(dc, foreground);
+    SetBkMode(dc, TRANSPARENT);
+    UINT align = DT_LEFT;
+    if ((item.fmt & HDF_JUSTIFYMASK) == HDF_RIGHT) align = DT_RIGHT;
+    else if ((item.fmt & HDF_JUSTIFYMASK) == HDF_CENTER) align = DT_CENTER;
+    if (rect.right > rect.left)
+        DrawTextW(dc, title, -1, &rect, align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    RestoreDC(dc, saved);
+    return CDRF_SKIPDEFAULT;
+}
+
+static LRESULT CALLBACK table_header_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
+                                         UINT_PTR id, DWORD_PTR data) {
+    if (message == WM_NOTIFY) {
+        const NMHDR *notice = (const NMHDR *)lparam;
+        if (notice->code == NM_CUSTOMDRAW && notice->hwndFrom == ListView_GetHeader(hwnd))
+            return draw_table_header(notice->hwndFrom, (NMCUSTOMDRAW *)lparam, (HFONT)data);
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, table_header_proc, id);
+        if (data) DeleteObject((HFONT)data);
+    }
+    return DefSubclassProc(hwnd, message, wparam, lparam);
+}
+
+static void style_table_header(uiTable *table) {
+    HWND hwnd = (HWND)uiControlHandle(uiControl(table));
+    HWND header = ListView_GetHeader(hwnd);
+    if (!header) return;
+
+    HFONT base = (HFONT)SendMessageW(header, WM_GETFONT, 0, 0);
+    if (!base) base = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+    HFONT bold = NULL;
+    LOGFONTW font;
+    if (base && GetObjectW(base, sizeof(font), &font)) {
+        font.lfWeight = FW_BOLD;
+        bold = CreateFontIndirectW(&font);
+    }
+    if (SetWindowSubclass(hwnd, table_header_proc, 0, (DWORD_PTR)bold))
+        InvalidateRect(header, NULL, TRUE);
+    else if (bold)
+        DeleteObject(bold);
+}
+
 #endif
 
 static DownloadRow *add_row(int id, const char *filename) {
@@ -1413,8 +1792,8 @@ static int on_child_window_closing(uiWindow *w, void *data) {
     persist_add_urls_window_state(w);
     if (data && g_active_add_urls_ctx == (AddUrlsCtx *)data)
         g_active_add_urls_ctx = NULL;
-    if (data) free(data);
     uiControlDestroy(uiControl(w));
+    free(data);
     return 0;
 }
 
@@ -1422,72 +1801,110 @@ static void on_add_urls_submit(uiButton *b, void *ud) {
     (void)b;
     AddUrlsCtx *ctx = (AddUrlsCtx *)ud;
     char *text = uiMultilineEntryText(ctx->urls_entry);
-    
-    if (text) {
-        char *p = text;
-        while (p && *p) {
-            char *end = strchr(p, '\n');
-            if (end) *end = '\0'; /* Temporarily terminate the line */
-            
-            char *url = p;
-            while (*url && isspace((unsigned char)*url)) url++; /* Trim leading */
-            size_t url_len = strlen(url);
-            if (url_len > 0) {
-                char *tail = url + url_len - 1;
-                while (tail >= url && isspace((unsigned char)*tail)) { *tail = '\0'; tail--; } /* Trim trailing */
-            }
-
-            if (is_valid_url(url)) {
-                task_queue_push(&g_url_queue, url);
-                gui_log(LOG_INFO, "Queued: %s", url);
-            }
-            p = end ? end + 1 : NULL;
+    UrlList urls = {0};
+    int ok = collect_http_urls(text, &urls);
+    if (ok) {
+        for (size_t i = 0; i < urls.count; i++) {
+            task_queue_push(&g_url_queue, urls.items[i]);
+            gui_log(LOG_INFO, "Queued: %s", urls.items[i]);
         }
-        uiFreeText(text);
     }
-    persist_add_urls_window_state(ctx->win);
-    if (g_active_add_urls_ctx == ctx) g_active_add_urls_ctx = NULL;
-    uiControlDestroy(uiControl(ctx->win));
-    free(ctx);
+    free(urls.items);
+    if (text) uiFreeText(text);
+    if (!ok) {
+        uiMsgBoxError(ctx->win, "Could not read URLs", "Your draft is still open. Please try again.");
+        return;
+    }
+    on_child_window_closing(ctx->win, ctx);
 }
 
-static void show_add_urls_window(const char *initial_text) {
+static void on_add_urls_cancel(uiButton *button, void *data) {
+    (void)button;
+    AddUrlsCtx *ctx = data;
+    on_child_window_closing(ctx->win, ctx);
+}
+
+static void show_add_urls_window(void) {
+    if (g_active_add_urls_ctx) {
+        AddUrlsCtx *ctx = g_active_add_urls_ctx;
+        uiControlShow(uiControl(ctx->win));
+#ifdef _WIN32
+        HWND hwnd = (HWND)uiControlHandle(uiControl(ctx->win));
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+#endif
+        uiControlSetFocus(uiControl(ctx->urls_entry));
+        return;
+    }
+
+    AddUrlsCtx *ctx = malloc(sizeof(AddUrlsCtx));
+    if (!ctx) {
+        gui_log(LOG_ERROR, "Failed to allocate Add URLs dialog context.");
+        return;
+    }
     int window_width = 700;
     int window_height = 400;
 
     gui_get_window_size(LUDO_GUI_WINDOW_ADD_URLS, 700, 400, &window_width, &window_height);
     uiWindow *win = uiNewWindow("Add Multiple URLs", window_width, window_height, 0);
     uiWindowSetMargined(win, 1);
+#ifdef _WIN32
+    uiWindowsWindowSetBackgroundColor(win, RGB(242, 246, 252));
+#endif
     
     uiBox *vbox = uiNewVerticalBox();
     uiBoxSetPadded(vbox, 1);
     
     uiLabel *lbl = uiNewLabel("Enter URLs (one per line):");
+#ifdef _WIN32
+    uiWindowsLabelSetTextColor(lbl, RGB(40, 59, 91));
+#endif
     uiBoxAppend(vbox, uiControl(lbl), 0);
     
     uiMultilineEntry *me = uiNewMultilineEntry();
-    if (initial_text) uiMultilineEntrySetText(me, initial_text);
+    char *clipboard = get_clipboard_text();
+    UrlList urls = {0};
+    if (collect_http_urls(clipboard, &urls) && urls.count) {
+        /* Compact the validated lines in place, keeping their clipboard order. */
+        char *out = clipboard;
+        for (size_t i = 0; i < urls.count; i++) {
+            if (i) *out++ = '\n';
+            size_t length = strlen(urls.items[i]);
+            memmove(out, urls.items[i], length);
+            out += length;
+        }
+        *out = '\0';
+        uiMultilineEntrySetText(me, clipboard);
+    }
+    free(urls.items);
+    free_clipboard_text(clipboard);
     uiBoxAppend(vbox, uiControl(me), 1);
     
     uiButton *btn = uiNewButton("Add to Queue");
-    uiBoxAppend(vbox, uiControl(btn), 0);
+    uiButton *cancel = uiNewButton("Cancel");
+#ifdef _WIN32
+    const uiWindowsButtonStyle cancel_style = { RGB(235, 240, 249), RGB(40, 59, 91), RGB(177, 192, 215), 7 };
+    style_toolbar_button(btn, ICON_ADD, &primary_download_style);
+    uiWindowsButtonSetStyle(cancel, &cancel_style);
+#endif
+    uiBox *actions = uiNewHorizontalBox();
+    uiBoxSetPadded(actions, 1);
+    uiBoxAppend(actions, uiControl(uiNewHorizontalBox()), 1);
+    uiBoxAppend(actions, uiControl(cancel), 0);
+    uiBoxAppend(actions, uiControl(btn), 0);
+    uiBoxAppend(vbox, uiControl(actions), 0);
     
-    AddUrlsCtx *ctx = malloc(sizeof(AddUrlsCtx));
-    if (!ctx) {
-        gui_log(LOG_ERROR, "Failed to allocate Add URLs dialog context.");
-        uiControlDestroy(uiControl(win));
-        return;
-    }
     ctx->win = win;
     ctx->urls_entry = me;
     g_active_add_urls_ctx = ctx;
 
     uiButtonOnClicked(btn, on_add_urls_submit, ctx);
-    uiWindowOnClosing(win, (int (*)(uiWindow *, void *))on_child_window_closing, ctx);
+    uiButtonOnClicked(cancel, on_add_urls_cancel, ctx);
+    uiWindowOnClosing(win, on_child_window_closing, ctx);
     
     uiWindowSetChild(win, uiControl(vbox));
     gui_enable_window_persistence(win, &g_add_urls_window_config_id);
     uiControlShow(uiControl(win));
+    uiControlSetFocus(uiControl(me));
 }
 
 static void on_add_clicked(uiButton *sender, void *data) {
@@ -1639,6 +2056,18 @@ void gui_shutdown(void) {
 }
 
 void gui_cleanup(void) {
+    LogPkt *pkt = take_activity_packets(1);
+    while (pkt) {
+        LogPkt *next = pkt->next;
+        free(pkt);
+        pkt = next;
+    }
+    if (g_gui.log_model) {
+        uiFreeTableModel(g_gui.log_model);
+        g_gui.log_model = NULL;
+    }
+    g_gui.log_table = NULL;
+    g_gui.log_copy = NULL;
     if (g_downloads_model) {
         uiFreeTableModel(g_downloads_model);
         g_downloads_model = NULL;
@@ -1676,16 +2105,7 @@ static int on_should_quit(void *data) {
 /* ========================================================================= */
 static void on_add_urls_clicked(uiMenuItem *sender, uiWindow *w, void *data) {
     (void)sender; (void)w; (void)data;
-    char *clipboard = get_clipboard_text();
-    if (clipboard && clipboard[0] != '\0') {
-        // check if clipboard contains "https://" or  "http://" before showing the dialog
-        if (strstr(clipboard, "http://") || strstr(clipboard, "https://")) {
-            show_add_urls_window(clipboard);
-        } else {
-            show_add_urls_window(NULL);
-        }
-        free_clipboard_text(clipboard);
-    }
+    show_add_urls_window();
 }
 
 static void on_pause_clicked(uiMenuItem *sender, uiWindow *w, void *data) {
@@ -2109,15 +2529,81 @@ static void on_lua_ref_clicked(uiMenuItem *sender, uiWindow *w, void *data) {
 
 static void on_about_clicked(uiMenuItem *sender, uiWindow *w, void *data) {
     (void)sender; (void)w; (void)data;
-    uiMsgBox(g_gui.window,
-             "About LUDO",
-             "LUDO\n\n"
-             "Lua powered and streamlined download manager");
+    char summary[256];
+    snprintf(summary, sizeof(summary), "%s\n\nVersion %s", LUDO_DESCRIPTION, LUDO_VERSION_STR);
+#ifdef _WIN32
+    char details[128];
+    snprintf(details, sizeof(details), "Windows %u-bit build\n%s\nlibui-ng",
+             (unsigned int)(sizeof(void *) * 8), LUA_RELEASE);
+    wchar_t *content = utf8_to_wide_dup(summary);
+    wchar_t *build_details = utf8_to_wide_dup(details);
+    wchar_t *contact = utf8_to_wide_dup("Contact " LUDO_COMPANY);
+    TASKDIALOGCONFIG dialog = {0};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = (HWND)uiControlHandle(uiControl(g_gui.window));
+    dialog.hInstance = GetModuleHandleW(NULL);
+    dialog.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+    dialog.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+    dialog.pszWindowTitle = L"About Ludo";
+    dialog.pszMainIcon = MAKEINTRESOURCEW(IDI_APP_ICON);
+    dialog.pszMainInstruction = L"Ludo";
+    dialog.pszContent = content;
+    dialog.pszExpandedInformation = build_details;
+    dialog.pszCollapsedControlText = L"Show build details";
+    dialog.pszExpandedControlText = L"Hide build details";
+    dialog.pszFooter = contact;
+
+    HRESULT result = content && build_details && contact
+        ? TaskDialogIndirect(&dialog, NULL, NULL, NULL) : E_OUTOFMEMORY;
+    free(content);
+    free(build_details);
+    free(contact);
+    if (SUCCEEDED(result)) return;
+#endif
+    char message[384];
+    snprintf(message, sizeof(message), "%s\n\n%s\nlibui-ng\n\nContact %s",
+             summary, LUA_RELEASE, LUDO_COMPANY);
+    uiMsgBox(g_gui.window, "About Ludo", message);
 }
 
 /* ========================================================================= */
 /* Menu Initialization (Must run BEFORE uiNewWindow)                         */
 /* ========================================================================= */
+
+#ifdef _WIN32
+typedef struct {
+    const char *label;
+    const char *icon;
+    void (*activate)(uiMenuItem *, uiWindow *, void *);
+    uiWindowsButtonStyle style;
+} ToolbarAction;
+
+static void on_toolbar_clicked(uiButton *sender, void *data) {
+    (void)sender;
+    const ToolbarAction *action = data;
+    action->activate(NULL, g_gui.window, NULL);
+}
+
+static uiBox *create_download_toolbar(void) {
+    static ToolbarAction actions[] = {
+        { "Add URLs", ICON_ADD, on_add_urls_clicked, { RGB(224, 238, 255), RGB(27, 73, 137), RGB(153, 185, 229), 7 } },
+        { "Pause", ICON_PAUSE, on_pause_clicked, { RGB(255, 242, 214), RGB(105, 63, 8), RGB(218, 172, 102), 7 } },
+        { "Resume", ICON_RESUME, on_resume_clicked, { RGB(222, 244, 232), RGB(22, 85, 57), RGB(143, 195, 167), 7 } },
+        { "Remove", ICON_REMOVE, on_remove_clicked, { RGB(253, 232, 232), RGB(145, 37, 44), RGB(224, 158, 163), 7 } },
+        { "Settings", ICON_SETTING, on_setting_clicked, { RGB(235, 240, 249), RGB(40, 59, 91), RGB(177, 192, 215), 7 } },
+    };
+    uiBox *toolbar = uiNewHorizontalBox();
+    uiBoxSetPadded(toolbar, 1);
+    for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
+        ToolbarAction *action = &actions[i];
+        uiButton *button = uiNewButton(action->label);
+        style_toolbar_button(button, action->icon, &action->style);
+        uiButtonOnClicked(button, on_toolbar_clicked, action);
+        uiBoxAppend(toolbar, uiControl(button), 0);
+    }
+    return toolbar;
+}
+#endif
 
 static void setup_menus(void) {
     uiMenu *menu;
@@ -2357,6 +2843,7 @@ void gui_create(void) {
 
 #ifdef _WIN32
     set_main_window_icon();
+    uiWindowsWindowSetBackgroundColor(g_gui.window, RGB(242, 246, 252));
 #endif
 
     /* Root vertical box */
@@ -2369,6 +2856,9 @@ void gui_create(void) {
 
     /* ---- URL Label ---- */
     uiLabel *url_label = uiNewLabel("URL");
+#ifdef _WIN32
+    uiWindowsLabelSetTextColor(url_label, RGB(40, 59, 91));
+#endif
     uiBoxAppend(input_row, uiControl(url_label), 0);
 
     /* ---- URL Entry and Add Button ---- */
@@ -2376,11 +2866,19 @@ void gui_create(void) {
     uiEntrySetText(g_gui.url_entry, "");
     uiBoxAppend(input_row, uiControl(g_gui.url_entry), 1 /* stretchy */);
 
+#ifdef _WIN32
+    g_gui.tb_add = uiNewButton("Add Download");
+    style_toolbar_button(g_gui.tb_add, ICON_ADD, &primary_download_style);
+#else
     g_gui.tb_add = uiNewButton(" +  Add Download ");
+#endif
     uiButtonOnClicked(g_gui.tb_add, on_add_clicked, NULL);
     uiBoxAppend(input_row, uiControl(g_gui.tb_add), 0);
 
     uiBoxAppend(root, uiControl(input_row), 0);
+#ifdef _WIN32
+    uiBoxAppend(root, uiControl(create_download_toolbar()), 0);
+#endif
 
     /* Table model handler */
     memset(&g_downloads_mh, 0, sizeof(g_downloads_mh));
@@ -2411,28 +2909,68 @@ void gui_create(void) {
     uiTableAppendTextColumn(t, "Added", 4, uiTableModelColumnNeverEditable, NULL);
     uiTableAppendTextColumn(t, "Speed", 5, uiTableModelColumnNeverEditable, NULL);
     uiTableAppendProgressBarColumn(t, "Progress", 6);
+#ifdef _WIN32
+    const uiWindowsProgressBarStyle progress_style = { RGB(228, 237, 248), RGB(17, 127, 103), RGB(180, 197, 221), 0 };
+    uiWindowsTableSetProgressBarStyle(t, &progress_style);
+#endif
     uiTableAppendButtonColumn(t, "@", 7, 8);
     gui_apply_table_widths(t, LUDO_GUI_TABLE_DOWNLOADS);
+#ifdef _WIN32
+    style_table_header(t);
+#endif
 
     uiBoxAppend(root, uiControl(t), 1);
 
     uiBoxAppend(root, uiControl(uiNewHorizontalSeparator()), 0);
 
     /* ---- Log area ---- */
-    g_gui.log_view = uiNewMultilineEntry();
-    uiMultilineEntrySetReadOnly(g_gui.log_view, 1);
+    uiBox *log_header = uiNewHorizontalBox();
+    uiButton *log_toggle = uiNewButton("Hide Activity Log");
+    uiButtonOnClicked(log_toggle, on_activity_toggle, NULL);
+    uiBoxAppend(log_header, uiControl(log_toggle), 0);
+    uiBoxSetPadded(log_header, 1);
+    g_gui.log_copy = uiNewButton("Copy Message");
+#ifdef _WIN32
+    const uiWindowsButtonStyle log_action_style = { RGB(235, 240, 249), RGB(40, 59, 91), RGB(177, 192, 215), 7 };
+    style_toolbar_button(log_toggle, ICON_MINUS, &log_action_style);
+    style_toolbar_button(g_gui.log_copy, ICON_COPY, &log_action_style);
+#endif
+    uiButtonOnClicked(g_gui.log_copy, on_activity_copy, NULL);
+    uiControlDisable(uiControl(g_gui.log_copy));
+    uiBoxAppend(log_header, uiControl(g_gui.log_copy), 0);
+    uiBoxAppend(root, uiControl(log_header), 0);
 
-    uiGroup *log_group = uiNewGroup("Activity Log");
-    uiGroupSetMargined(log_group, 1);
-    uiGroupSetChild(log_group, uiControl(g_gui.log_view));
-    uiBoxAppend(root, uiControl(log_group), 1 /* stretchy */);
+    activity_first = activity_count = 0;
+    g_gui.log_model = uiNewTableModel(&activity_handler);
+    uiTableParams log_params = { .Model = g_gui.log_model, .RowBackgroundColorModelColumn = LOG_BACKGROUND_COL };
+    g_gui.log_table = uiNewTable(&log_params);
+    uiTableSetSelectionMode(g_gui.log_table, uiTableSelectionModeZeroOrMany);
+    uiTableOnSelectionChanged(g_gui.log_table, on_activity_selection_changed, NULL);
+    uiTableTextColumnOptionalParams severity = { .ColorModelColumn = LOG_COLOR_COL };
+    uiTableAppendTextColumn(g_gui.log_table, "Time", LOG_TIME_COL, uiTableModelColumnNeverEditable, NULL);
+    uiTableAppendTextColumn(g_gui.log_table, "Level", LOG_LEVEL_COL, uiTableModelColumnNeverEditable, &severity);
+    uiTableAppendTextColumn(g_gui.log_table, "Message", LOG_MESSAGE_COL, uiTableModelColumnNeverEditable, NULL);
+    uiTableColumnSetWidth(g_gui.log_table, 0, 80);
+    uiTableColumnSetWidth(g_gui.log_table, 1, 90);
+    uiTableColumnSetWidth(g_gui.log_table, 2, main_window_width > 380 ? main_window_width - 205 : 175);
+#ifdef _WIN32
+    style_table_header(g_gui.log_table);
+#endif
+    uiBoxAppend(root, uiControl(g_gui.log_table), 1 /* stretchy */);
+    while (atomic_flag_test_and_set(&activity_lock)) {}
+    activity_accepting = 1;
+    atomic_flag_clear(&activity_lock);
 
     uiWindowSetChild(g_gui.window, uiControl(root));
     gui_enable_window_persistence(g_gui.window, &g_main_window_config_id);
     uiControlShow(uiControl(g_gui.window));
-    /* Apply clipboard check now (on creation) and also when window is focused */
-    paste_clipboard_url_if_valid();
-    uiWindowOnFocusChanged(g_gui.window, on_main_window_focus_changed, NULL);
+    paste_clipboard_url_if_empty();
+    uiWindowOnFocusChanged(g_gui.window, on_clipboard_window_focus_changed, NULL);
+#ifdef _WIN32
+    HWND main_hwnd = (HWND)uiControlHandle(uiControl(g_gui.window));
+    if (SetWindowSubclass(main_hwnd, clipboard_window_proc, 0, 0))
+        AddClipboardFormatListener(main_hwnd);
+#endif
 
     /* Register progress callback with the download manager */
     download_manager_set_progress_cb(gui_on_progress, NULL);

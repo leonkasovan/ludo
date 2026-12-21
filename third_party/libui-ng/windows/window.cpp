@@ -28,7 +28,34 @@ struct uiWindow {
 	void (*onPositionChanged)(uiWindow *, void *);
 	void *onPositionChangedData;
 	BOOL changingPosition;
+	HBRUSH backgroundBrush;
 };
+
+static const WCHAR backgroundProperty[] = L"libui.WindowBackgroundBrush";
+
+HBRUSH uiprivWindowBackgroundBrush(HWND hwnd)
+{
+	if (uiprivHighContrast()) return NULL;
+	for (; hwnd != NULL; hwnd = GetParent(hwnd)) {
+		HBRUSH brush = (HBRUSH) GetPropW(hwnd, backgroundProperty);
+		if (brush != NULL) return brush;
+	}
+	return NULL;
+}
+
+void uiWindowsWindowSetBackgroundColor(uiWindow *w, COLORREF color)
+{
+	HBRUSH brush = color != CLR_INVALID ? CreateSolidBrush(color) : NULL;
+	if (color != CLR_INVALID && brush == NULL) return;
+	if (brush != NULL && !SetPropW(w->hwnd, backgroundProperty, brush)) {
+		DeleteObject(brush);
+		return;
+	}
+	if (brush == NULL) RemovePropW(w->hwnd, backgroundProperty);
+	if (w->backgroundBrush != NULL) DeleteObject(w->backgroundBrush);
+	w->backgroundBrush = brush;
+	RedrawWindow(w->hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
 
 // from https://msdn.microsoft.com/en-us/library/windows/desktop/dn742486.aspx#sizingandspacing
 #define windowMargin 7
@@ -91,6 +118,25 @@ static LRESULT CALLBACK windowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
 	if (handleParentMessages(hwnd, uMsg, wParam, lParam, &lResult) != FALSE)
 		return lResult;
 	switch (uMsg) {
+	case WM_ERASEBKGND:
+		if (w->backgroundBrush != NULL && !uiprivHighContrast()) {
+			RECT rect;
+			GetClientRect(hwnd, &rect);
+			FillRect((HDC) wParam, &rect, w->backgroundBrush);
+			return 1;
+		}
+		break;
+	case WM_CTLCOLORSTATIC:
+	case WM_CTLCOLORBTN:
+		if (w->backgroundBrush != NULL && !uiprivHighContrast()) {
+			SetBkMode((HDC) wParam, TRANSPARENT);
+			return (LRESULT) w->backgroundBrush;
+		}
+		break;
+	case WM_SETTINGCHANGE:
+	case WM_SYSCOLORCHANGE:
+		RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+		break;
 	case WM_COMMAND:
 		// not a menu
 		if (lParam != 0)
@@ -98,7 +144,7 @@ static LRESULT CALLBACK windowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
 		// IsDialogMessage() will also generate IDOK and IDCANCEL when pressing Enter and Escape (respectively) on some controls, like EDIT controls
 		// swallow those too; they'll cause runMenuEvent() to panic
 		// TODO fix the root cause somehow
-		if (HIWORD(wParam) != 0 || LOWORD(wParam) <= IDCANCEL)
+		if (HIWORD(wParam) > 1 || LOWORD(wParam) <= IDCANCEL)
 			break;
 		runMenuEvent(LOWORD(wParam), uiWindow(w));
 		return 0;
@@ -190,6 +236,8 @@ static void uiWindowDestroy(uiControl *c)
 		freeMenubar(w->menubar);
 	// and finally free ourselves
 	windows.erase(w);
+	RemovePropW(w->hwnd, backgroundProperty);
+	if (w->backgroundBrush != NULL) DeleteObject(w->backgroundBrush);
 	uiWindowsEnsureDestroyWindow(w->hwnd);
 	uiFreeControl(uiControl(w));
 }

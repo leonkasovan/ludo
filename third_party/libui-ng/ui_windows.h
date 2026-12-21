@@ -261,6 +261,49 @@ _UI_EXTERN BOOL uiWindowsShouldStopSyncEnableState(uiWindowsControl *c, int enab
 // TODO document
 _UI_EXTERN void uiWindowsControlNotifyVisibilityChanged(uiWindowsControl *c);
 
+// Optional Windows control styling. Colors are opaque COLORREF values (RGB()).
+// Corner radii and image dimensions are in logical pixels at 96 DPI.
+typedef struct uiWindowsButtonStyle {
+	COLORREF background;
+	COLORREF text;
+	COLORREF border;
+	double cornerRadius;
+} uiWindowsButtonStyle;
+
+typedef enum uiWindowsButtonImagePosition {
+	uiWindowsButtonImageLeft,
+	uiWindowsButtonImageRight,
+	uiWindowsButtonImageTop,
+	uiWindowsButtonImageBottom,
+	uiWindowsButtonImageOnly,
+	uiWindowsButtonTextOnly
+} uiWindowsButtonImagePosition;
+
+// NULL style restores native colors. The button retains its own image reference;
+// passing NULL as the image removes it. The text remains the accessible name.
+_UI_EXTERN void uiWindowsButtonSetStyle(uiButton *b, const uiWindowsButtonStyle *style);
+_UI_EXTERN void uiWindowsButtonSetImage(uiButton *b, uiImage *image, uiWindowsButtonImagePosition position);
+
+// Returns an owned image, or NULL on failure (with an optional HRESULT).
+_UI_EXTERN uiImage *uiWindowsLoadImageFromFile(const char *filename, double width, double height, HRESULT *error);
+
+// CLR_INVALID restores the default color. Label backgrounds may be transparent.
+_UI_EXTERN void uiWindowsLabelSetTextColor(uiLabel *l, COLORREF color);
+_UI_EXTERN void uiWindowsLabelSetBackgroundColor(uiLabel *l, COLORREF color);
+_UI_EXTERN void uiWindowsWindowSetBackgroundColor(uiWindow *w, COLORREF color);
+
+typedef struct uiWindowsProgressBarStyle {
+	COLORREF track;
+	COLORREF fill;
+	COLORREF border;
+	double cornerRadius;
+} uiWindowsProgressBarStyle;
+
+// NULL style restores native progress drawing.
+_UI_EXTERN void uiWindowsProgressBarSetStyle(uiProgressBar *p, const uiWindowsProgressBarStyle *style);
+// Applies to all progress columns in this table. NULL restores native drawing.
+_UI_EXTERN void uiWindowsTableSetProgressBarStyle(uiTable *t, const uiWindowsProgressBarStyle *style);
+
 #ifdef __cplusplus
 }
 #endif

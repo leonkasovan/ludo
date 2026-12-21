@@ -91,6 +91,44 @@ ID2D1DCRenderTarget *makeHDCRenderTarget(HDC dc, RECT *r)
 	return rt;
 }
 
+bool uiprivHighContrast(void)
+{
+	HIGHCONTRASTW settings = { sizeof (HIGHCONTRASTW) };
+	return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof settings, &settings, 0) &&
+		(settings.dwFlags & HCF_HIGHCONTRASTON);
+}
+
+COLORREF uiprivParentBackground(HWND hwnd, HDC dc)
+{
+	HBRUSH brush = uiprivWindowBackgroundBrush(GetParent(hwnd));
+	if (brush == NULL)
+		brush = (HBRUSH) SendMessageW(GetParent(hwnd), WM_CTLCOLORSTATIC,
+			(WPARAM) dc, (LPARAM) hwnd);
+	LOGBRUSH info;
+	if (brush != NULL && GetObjectW(brush, sizeof info, &info) && info.lbStyle == BS_SOLID)
+		return info.lbColor;
+	return GetSysColor(COLOR_BTNFACE);
+}
+
+D2D1_COLOR_F uiprivD2DColor(COLORREF color)
+{
+	return D2D1::ColorF(GetRValue(color) / 255.0f, GetGValue(color) / 255.0f,
+		GetBValue(color) / 255.0f, 1.0f);
+}
+
+void uiprivFillRoundedRect(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush,
+	D2D1_RECT_F rect, float radius, COLORREF color)
+{
+	if (rect.right <= rect.left || rect.bottom <= rect.top)
+		return;
+	float limit = (rect.right - rect.left) / 2;
+	if ((rect.bottom - rect.top) / 2 < limit) limit = (rect.bottom - rect.top) / 2;
+	if (!(radius > 0)) radius = 0;
+	if (radius > limit) radius = limit;
+	brush->SetColor(uiprivD2DColor(color));
+	rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush);
+}
+
 static void resetTarget(ID2D1RenderTarget *rt)
 {
 	D2D1_MATRIX_3X2_F dm;

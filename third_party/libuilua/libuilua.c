@@ -17,6 +17,9 @@
 #include <lauxlib.h>
 
 #include "ui.h"
+#ifdef _WIN32
+#include "ui_windows.h"
+#endif
 
 
 /*
@@ -28,8 +31,9 @@
 #define RETURN_SELF lua_pushvalue(L, 1); return 1;
 
 #define CREATE_META(n) \
-	luaL_newmetatable(L, "libui." #n);  \
-	luaL_setfuncs(L, meta_ ## n, 0);
+	luaL_newmetatable(L, "libui." #n); \
+	luaL_setfuncs(L, meta_ ## n, 0); \
+	lua_pop(L, 1);
 
 #define CREATE_OBJECT(t, c) \
 	struct wrap *w = lua_newuserdata(L, sizeof(struct wrap)); \
@@ -49,6 +53,41 @@ struct wrap {
 struct imgwrap {
 	uiImage *img;
 };
+
+#ifdef _WIN32
+static COLORREF check_rgb(lua_State *L, int index)
+{
+	if (lua_isnoneornil(L, index)) return CLR_INVALID;
+	index = lua_absindex(L, index);
+	luaL_checktype(L, index, LUA_TTABLE);
+	unsigned char rgb[3];
+	for (int i = 0; i < 3; i++) {
+		lua_rawgeti(L, index, i + 1);
+		double value = luaL_checknumber(L, -1);
+		if (!(value >= 0 && value <= 1)) luaL_error(L, "RGB components must be between 0 and 1");
+		rgb[i] = (unsigned char)(value * 255 + 0.5);
+		lua_pop(L, 1);
+	}
+	return RGB(rgb[0], rgb[1], rgb[2]);
+}
+
+static COLORREF style_rgb(lua_State *L, const char *field, COLORREF fallback)
+{
+	lua_getfield(L, 2, field);
+	COLORREF color = check_rgb(L, -1);
+	lua_pop(L, 1);
+	return color == CLR_INVALID ? fallback : color;
+}
+
+static double style_radius(lua_State *L)
+{
+	lua_getfield(L, 2, "cornerRadius");
+	double radius = luaL_optnumber(L, -1, 4);
+	lua_pop(L, 1);
+	if (!(radius >= 0 && radius <= 32767)) luaL_error(L, "cornerRadius must be between 0 and 32767");
+	return radius;
+}
+#endif
 
 /* forward declaration — used by CREATE_OBJECT macro */
 int l_gc(lua_State *L);
@@ -369,10 +408,45 @@ int l_ButtonText(lua_State *L)
 	return 1;
 }
 
+#ifdef _WIN32
+static int l_ButtonSetStyle(lua_State *L)
+{
+	uiWindowsButtonStyle style;
+	if (lua_isnoneornil(L, 2)) uiWindowsButtonSetStyle(CAST_ARG(1, Button), NULL);
+	else {
+		luaL_checktype(L, 2, LUA_TTABLE);
+		style.background = style_rgb(L, "background", GetSysColor(COLOR_BTNFACE));
+		style.text = style_rgb(L, "text", GetSysColor(COLOR_BTNTEXT));
+		style.border = style_rgb(L, "border", GetSysColor(COLOR_BTNSHADOW));
+		style.cornerRadius = style_radius(L);
+		uiWindowsButtonSetStyle(CAST_ARG(1, Button), &style);
+	}
+	RETURN_SELF;
+}
+
+static int l_ButtonSetImage(lua_State *L)
+{
+	static const char *const positions[] = { "left", "right", "top", "bottom", "image-only", "text-only", NULL };
+	int position = luaL_checkoption(L, 3, "left", positions);
+	uiImage *image = NULL;
+	if (!lua_isnoneornil(L, 2)) {
+		struct imgwrap *iw = luaL_checkudata(L, 2, "libui.Image");
+		luaL_argcheck(L, iw->img != NULL, 2, "image has been freed");
+		image = iw->img;
+	}
+	uiWindowsButtonSetImage(CAST_ARG(1, Button), image, (uiWindowsButtonImagePosition)position);
+	RETURN_SELF;
+}
+#endif
+
 static struct luaL_Reg meta_Button[] = {
 	{ "Text",                 l_ButtonText },
 	{ "SetText",              l_ButtonSetText },
 	{ "OnClicked",            l_ButtonOnClicked },
+#ifdef _WIN32
+	{ "SetStyle",             l_ButtonSetStyle },
+	{ "SetImage",             l_ButtonSetImage },
+#endif
 	{ NULL }
 };
 
@@ -874,9 +948,27 @@ int l_LabelSetText(lua_State *L)
 }
 
 
+#ifdef _WIN32
+static int l_LabelSetTextColor(lua_State *L)
+{
+	uiWindowsLabelSetTextColor(CAST_ARG(1, Label), check_rgb(L, 2));
+	RETURN_SELF;
+}
+
+static int l_LabelSetBackgroundColor(lua_State *L)
+{
+	uiWindowsLabelSetBackgroundColor(CAST_ARG(1, Label), check_rgb(L, 2));
+	RETURN_SELF;
+}
+#endif
+
 static struct luaL_Reg meta_Label[] = {
 	{ "Text",                 l_LabelText },
 	{ "SetText",              l_LabelSetText },
+#ifdef _WIN32
+	{ "SetTextColor",         l_LabelSetTextColor },
+	{ "SetBackgroundColor",   l_LabelSetBackgroundColor },
+#endif
 	{ NULL }
 };
 
@@ -1018,9 +1110,29 @@ int l_ProgressBarValue(lua_State *L)
 	return 1;
 }
 
+#ifdef _WIN32
+static int l_ProgressBarSetStyle(lua_State *L)
+{
+	uiWindowsProgressBarStyle style;
+	if (lua_isnoneornil(L, 2)) uiWindowsProgressBarSetStyle(CAST_ARG(1, ProgressBar), NULL);
+	else {
+		luaL_checktype(L, 2, LUA_TTABLE);
+		style.track = style_rgb(L, "track", GetSysColor(COLOR_BTNFACE));
+		style.fill = style_rgb(L, "fill", GetSysColor(COLOR_HIGHLIGHT));
+		style.border = style_rgb(L, "border", GetSysColor(COLOR_BTNSHADOW));
+		style.cornerRadius = style_radius(L);
+		uiWindowsProgressBarSetStyle(CAST_ARG(1, ProgressBar), &style);
+	}
+	RETURN_SELF;
+}
+#endif
+
 static struct luaL_Reg meta_ProgressBar[] = {
 	{ "Value",                l_ProgressBarValue },
 	{ "SetValue",             l_ProgressBarSetValue },
+#ifdef _WIN32
+	{ "SetStyle",             l_ProgressBarSetStyle },
+#endif
 	{ NULL }
 };
 
@@ -1515,6 +1627,14 @@ int l_WindowMargined(lua_State *L)
 	return 1;
 }
 
+#ifdef _WIN32
+static int l_WindowSetBackgroundColor(lua_State *L)
+{
+	uiWindowsWindowSetBackgroundColor(CAST_ARG(1, Window), check_rgb(L, 2));
+	RETURN_SELF;
+}
+#endif
+
 static struct luaL_Reg meta_Window[] = {
 	{ "Title",               l_WindowTitle },
 	{ "SetTitle",            l_WindowSetTitle },
@@ -1541,6 +1661,9 @@ static struct luaL_Reg meta_Window[] = {
 	{ "Enabled",             l_ControlEnabled },
 	{ "Destroy",             l_ControlDestroy },
 	{ "SetFocus",            l_ControlSetFocus },
+#ifdef _WIN32
+	{ "SetBackgroundColor",  l_WindowSetBackgroundColor },
+#endif
 	{ NULL }
 };
 
@@ -2010,6 +2133,29 @@ static int l_ImageGC(lua_State *L)
 	}
 	return 0;
 }
+
+#ifdef _WIN32
+static int l_LoadImageFromFile(lua_State *L)
+{
+	const char *path = luaL_checkstring(L, 1);
+	double width = luaL_checknumber(L, 2);
+	double height = luaL_checknumber(L, 3);
+	HRESULT error;
+	uiImage *image = uiWindowsLoadImageFromFile(path, width, height, &error);
+	if (image == NULL) {
+		char message[80];
+		snprintf(message, sizeof message, "Unable to load image (HRESULT 0x%08lX)", (unsigned long)error);
+		lua_pushnil(L);
+		lua_pushstring(L, message);
+		return 2;
+	}
+	struct imgwrap *iw = lua_newuserdata(L, sizeof *iw);
+	iw->img = image;
+	luaL_getmetatable(L, "libui.Image");
+	lua_setmetatable(L, -2);
+	return 1;
+}
+#endif
 
 static int l_NewImage(lua_State *L)
 {
@@ -2616,6 +2762,9 @@ static struct luaL_Reg lui_table[] = {
 	{ "NewTableModel",          l_NewTableModel },
 	{ "NewImage",               l_NewImage },
 	{ "LoadImageFromMemory",    l_LoadImageFromMemory },
+#ifdef _WIN32
+	{ "LoadImageFromFile",      l_LoadImageFromFile },
+#endif
 	{ "ImageAppend",            l_ImageAppend },
 	{ "NewVerticalBox",         l_NewVerticalBox },
 	{ "NewVerticalSeparator", l_NewVerticalSeparator },
@@ -2715,6 +2864,7 @@ int luaopen_libuilua(lua_State *L)
 	lua_setfield(L, -2, "__gc");
 	lua_pushvalue(L, -1);
 	lua_setfield(L, -2, "__index");
+	lua_pop(L, 1);
 
 	luaL_newlib(L, lui_table);
 

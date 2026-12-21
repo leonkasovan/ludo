@@ -1667,6 +1667,7 @@ win:Show()
 | `win:Enable()` / `win:Disable()` | Enable/disable |
 | `win:Visible()` / `win:Enabled()` | Query state |
 | `win:Destroy()` | Destroy the window and free resources |
+| `win:SetBackgroundColor(rgb)` | Windows: set the client background to `{r,g,b}` (0–1); `nil` restores the system background |
 
 > **Programmatic close:** `win:Close()` does **not** exist in libuilua.
 > To close a window from code (e.g. a button callback), set `win_open = false`
@@ -1728,6 +1729,18 @@ end, nil)
 | `btn:Text()` → string | Get button label |
 | `btn:SetText(s)` | Set button label |
 | `btn:OnClicked(fn, data)` | Click handler: `fn(button, data)` |
+| `btn:SetStyle(style)` | Windows: optional `background`, `text`, `border` RGB tables and `cornerRadius` in logical pixels. Pass `nil` to restore native styling |
+| `btn:SetImage(img, position)` | Windows: attach an Image with placement `left` (default), `right`, `top`, `bottom`, `image-only`, or `text-only`; pass `nil` to remove |
+
+```lua
+local icon = assert(ui.LoadImageFromFile("res/toolbars/32/add.png", 24, 24))
+local btn = ui.NewButton("Add download")
+    :SetImage(icon, "left")
+    :SetStyle({ background = {0.10, 0.45, 0.88}, text = {1, 1, 1},
+                border = {0.08, 0.35, 0.72}, cornerRadius = 8 })
+```
+
+Windows style setters are chainable and opt-in. Hover, pressed, disabled and focus states are handled automatically, and Windows high contrast colors take precedence. The button retains the image independently of Lua garbage collection. For image-only buttons, the text remains the accessible name.
 
 ---
 
@@ -1743,6 +1756,8 @@ local lbl = ui.NewLabel("Status: ready")
 |--------|-------------|
 | `lbl:Text()` → string | Get label text |
 | `lbl:SetText(s)` | Set label text |
+| `lbl:SetTextColor(rgb)` | Windows: change the text color; `nil` restores the system color |
+| `lbl:SetBackgroundColor(rgb)` | Windows: set a solid background; `nil` restores the inherited background |
 
 ---
 
@@ -1821,6 +1836,7 @@ log:SetReadOnly(1)
 |--------|-------------|
 | `pb:Value()` → number | Get current value |
 | `pb:SetValue(n)` | Set value (0–100); `-1` = indeterminate |
+| `pb:SetStyle(style)` | Windows: optional `track`, `fill`, `border` RGB tables and `cornerRadius`; `nil` restores native drawing |
 
 ```lua
 pb:SetValue(-1)   -- pulsing
@@ -2232,12 +2248,14 @@ Images can be created from raw pixel data or decoded from memory (PNG, JPEG, BMP
 |----------|-------------|
 | `ui.NewImage(width, height)` → Image | Create a blank image with the given size (DPI-aware) |
 | `ui.LoadImageFromMemory(data)` → Image, err | Decode image bytes (PNG/JPEG/BMP/GIF) into an Image; returns `nil, error_string` on failure |
+| `ui.LoadImageFromFile(path, width, height)` → Image, err | Windows: load a PNG, JPEG or ICO from a UTF-8 file path with explicit logical dimensions at 96 DPI; returns `nil, error_string` on failure |
 | `img:Append(pixels, width, height)` | Append a pixel representation to the image for a specific DPI |
 
 **Notes:**
 
 - `ui.LoadImageFromMemory` accepts a Lua string containing raw image file bytes (e.g. from `http.get` or `http.get_async`). It auto-detects the format and performs alpha premultiplication (required by libui for correct rendering).
 - Images must be kept alive in Lua for as long as they are referenced by table models. Store them in a Lua table keyed by row number.
+- Windows buttons retain their own image representations. ICO loading preserves the available image densities. The new Windows-only methods are available when the corresponding module function or control method is present.
 - An `Image` can be returned from a `CellValue` handler for a column declared with `AppendImageColumn` or `AppendImageTextColumn`.
 - `ui.DrawBitmap(ctx, img, x, y, w, h)` draws an Image onto an Area draw context at arbitrary size (§7.23).
 - For full-size image display in a layout, use `ui.NewStaticImage()` (§7.26) instead of Table columns (which force images to icon size).

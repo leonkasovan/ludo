@@ -272,11 +272,83 @@ static HRESULT drawTextPart(HRESULT hr, struct drawState *s)
 // much of this is to imitate what shell32.dll's CDrawProgressBar does
 #define indeterminateSegments 8
 
+static void fillProgressRect(HDC dc, RECT r, double diameter, COLORREF color)
+{
+	LONG width = r.right - r.left;
+	LONG height = r.bottom - r.top;
+	if (width <= 0 || height <= 0)
+		return;
+	LONG limit = width < height ? width : height;
+	LONG arc = !(diameter > 0) ? 0 : (diameter >= limit ? limit : (LONG) diameter);
+	SetDCBrushColor(dc, color);
+	if (arc == 0)
+		FillRect(dc, &r, (HBRUSH) GetStockObject(DC_BRUSH));
+	else
+		RoundRect(dc, r.left, r.top, r.right, r.bottom, arc, arc);
+}
+
+static void fillProgressSegment(HDC dc, RECT r, double diameter, COLORREF color)
+{
+	if (diameter <= 0 && r.right > r.left && r.bottom - r.top >= 4) {
+		auto vertex = [color](LONG x, LONG y, int highlight) -> TRIVERTEX {
+			auto shade = [highlight](BYTE channel) -> COLOR16 {
+				return (COLOR16) ((channel + (255 - channel) * highlight / 100) << 8);
+			};
+			return { x, y, shade(GetRValue(color)), shade(GetGValue(color)), shade(GetBValue(color)), 0 };
+		};
+		LONG middle = r.top + (r.bottom - r.top) / 2;
+		TRIVERTEX vertices[] = {
+			vertex(r.left, r.top, 44),
+			vertex(r.right, middle, 26),
+			vertex(r.left, middle, 8),
+			vertex(r.right, r.bottom, 0),
+		};
+		GRADIENT_RECT bands[] = { { 0, 1 }, { 2, 3 } };
+		if (GradientFill(dc, vertices, ARRAYSIZE(vertices), bands, ARRAYSIZE(bands), GRADIENT_FILL_RECT_V))
+			return;
+	}
+	fillProgressRect(dc, r, diameter, color);
+}
+
+static void drawStyledProgressBar(struct drawState *s, RECT r, int progress, LONG position)
+{
+	const uiWindowsProgressBarStyle &style = s->t->progressBarStyle;
+	int saved = SaveDC(s->dc);
+	if (saved == 0)
+		return;
+	SelectObject(s->dc, GetStockObject(DC_BRUSH));
+	SelectObject(s->dc, GetStockObject(NULL_PEN));
+	double diameter = 2 * style.cornerRadius * GetDeviceCaps(s->dc, LOGPIXELSX) / 96;
+	InflateRect(&r, -4, -2);
+	fillProgressRect(s->dc, r, diameter, style.border);
+	InflateRect(&r, -1, -1);
+	fillProgressRect(s->dc, r, diameter - 2, style.track);
+	LONG width = r.right - r.left;
+	if (width > 0 && progress == -1) {
+		LONG segment = width / indeterminateSegments;
+		LONG offset = position % width;
+		RECT fill = r;
+		fill.left += offset;
+		if (offset + segment <= width) {
+			fill.right = fill.left + segment;
+		} else {
+			RECT wrapped = r;
+			wrapped.right = wrapped.left + offset + segment - width;
+			fillProgressSegment(s->dc, wrapped, diameter - 2, style.fill);
+		}
+		fillProgressSegment(s->dc, fill, diameter - 2, style.fill);
+	} else if (width > 0 && progress > 0) {
+		r.right = r.left + MulDiv(width, progress > 100 ? 100 : progress, 100);
+		fillProgressSegment(s->dc, r, diameter - 2, style.fill);
+	}
+	RestoreDC(s->dc, saved);
+}
+
 static HRESULT drawProgressBarPart(HRESULT hr, struct drawState *s)
 {
 	int progress;
 	LONG indeterminatePos;
-	HTHEME theme;
+	HTHEME theme = NULL;
 	RECT r;
 	RECT rBorder, rFill[2];
 	int i, nFill;
@@ -290,8 +362,6 @@ static HRESULT drawProgressBarPart(HRESULT hr, struct drawState *s)
 
 	progress = uiprivTableProgress(s->t, s->iItem, s->iSubItem, s->p->progressBarModelColumn, &indeterminatePos);
 
-	theme = OpenThemeData(s->t->hwnd, L"PROGRESS");
-
 	if (GetTextMetricsW(s->dc, &tm) == 0) {
 		logLastError(L"GetTextMetricsW()");
 		hr = E_FAIL;
@@ -301,6 +371,11 @@ static HRESULT drawProgressBarPart(HRESULT hr, struct drawState *s)
 	// this sets the height of the progressbar and vertically centers it in one fell swoop
 	r.top += (r.bottom - tm.tmHeight - r.top) / 2;
 	r.bottom = r.top + tm.tmHeight;
+	if (s->t->progressBarStyled && !uiprivHighContrast()) {
+		drawStyledProgressBar(s, r, progress, indeterminatePos);
+		return S_OK;
+	}
+	theme = OpenThemeData(s->t->hwnd, L"PROGRESS");
 
 	// TODO check errors
 	rBorder = r;

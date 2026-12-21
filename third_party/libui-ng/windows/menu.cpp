@@ -1,5 +1,6 @@
 // 24 april 2015
 #include "uipriv_windows.hpp"
+#include <vector>
 
 // LONGTERM migrate to std::vector
 
@@ -11,6 +12,7 @@ static WORD curID = 100;			// start somewhere safe
 static BOOL hasQuit = FALSE;
 static BOOL hasPreferences = FALSE;
 static BOOL hasAbout = FALSE;
+static HACCEL menuAccelerators = NULL;
 
 struct uiMenu {
 	WCHAR *name;
@@ -256,12 +258,70 @@ static HMENU makeMenu(uiMenu *m)
 	return menu;
 }
 
+static void makeMenuAccelerators(void)
+{
+	std::vector<ACCEL> shortcuts;
+
+	for (size_t i = 0; i < len; i++) {
+		for (size_t j = 0; j < menus[i]->len; j++) {
+			uiMenuItem *item = menus[i]->items[j];
+			if (item->name == NULL)
+				continue;
+			const WCHAR *key = wcsrchr(item->name, L'\t');
+			if (key == NULL)
+				continue;
+			key++;
+
+			ACCEL shortcut = { FVIRTKEY, 0, item->id };
+			if (wcsncmp(key, L"Ctrl+", 5) == 0) {
+				shortcut.fVirt |= FCONTROL;
+				key += 5;
+			}
+			if (wcsncmp(key, L"Shift+", 6) == 0) {
+				shortcut.fVirt |= FSHIFT;
+				key += 6;
+			}
+			if (wcscmp(key, L"F1") == 0)
+				shortcut.key = VK_F1;
+			else if (wcscmp(key, L"Del") == 0 && (shortcut.fVirt & FCONTROL))
+				shortcut.key = VK_DELETE;
+			else if ((shortcut.fVirt & FCONTROL) && key[0] >= L'A' && key[0] <= L'Z' && key[1] == L'\0')
+				shortcut.key = (WORD) key[0];
+			if (shortcut.key != 0)
+				shortcuts.push_back(shortcut);
+		}
+	}
+	if (!shortcuts.empty()) {
+		menuAccelerators = CreateAcceleratorTableW(shortcuts.data(), (int) shortcuts.size());
+		if (menuAccelerators == NULL)
+			logLastError(L"error creating menu accelerator table");
+	}
+}
+
+BOOL translateMenuShortcut(HWND window, MSG *msg)
+{
+	if (menuAccelerators == NULL || GetMenu(window) == NULL || !IsWindowEnabled(window) ||
+		msg->message != WM_KEYDOWN)
+		return FALSE;
+
+	// Keep Ctrl+Delete available for text editing.
+	if (msg->wParam == VK_DELETE && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) >= 0) {
+		WCHAR className[16];
+		if (GetClassNameW(msg->hwnd, className, ARRAYSIZE(className)) != 0 &&
+			wcscmp(className, L"Edit") == 0)
+			return FALSE;
+	}
+	return TranslateAcceleratorW(window, menuAccelerators, msg) != 0;
+}
+
 HMENU makeMenubar(void)
 {
 	HMENU menubar;
 	HMENU menu;
 	size_t i;
 
+	if (!menusFinalized)
+		makeMenuAccelerators();
 	menusFinalized = TRUE;
 
 	menubar = CreateMenu();
@@ -346,6 +406,11 @@ void uninitMenus(void)
 	uiMenu *m;
 	uiMenuItem *item;
 	size_t i, j;
+
+	if (menuAccelerators != NULL) {
+		DestroyAcceleratorTable(menuAccelerators);
+		menuAccelerators = NULL;
+	}
 
 	for (i = 0; i < len; i++) {
 		m = menus[i];

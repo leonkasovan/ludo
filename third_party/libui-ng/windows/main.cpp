@@ -51,10 +51,13 @@ static void processMessage(MSG *msg)
 		correctParent = parentToplevel(msg->hwnd);
 	else		// just to be safe
 		correctParent = GetActiveWindow();
-	if (correctParent != NULL)
+	if (correctParent != NULL) {
+		if (translateMenuShortcut(correctParent, msg))
+			return;
 		// this calls our mesage filter above for us
 		if (IsDialogMessage(correctParent, msg) != 0)
 			return;
+	}
 	TranslateMessage(msg);
 	DispatchMessageW(msg);
 }

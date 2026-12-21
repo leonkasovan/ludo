@@ -54,6 +54,8 @@ static INT_PTR CALLBACK dlgproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 		return TRUE;
 	}
 	if (handleParentMessages(hwnd, uMsg, wParam, lParam, &lResult) != FALSE) {
+		if (uMsg == WM_CTLCOLORSTATIC)
+			return lResult;
 		SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, (LONG_PTR) lResult);
 		return TRUE;
 	}

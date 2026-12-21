@@ -49,6 +49,87 @@ void uiFreeImage(uiImage *i)
 // so I guess we can assume PBGRA is correct...? (TODO)
 #define formatForGDI GUID_WICPixelFormat32bppPBGRA
 
+uiImage *uiprivRetainImage(uiImage *i)
+{
+	if (i == NULL)
+		return NULL;
+	uiImage *copy = uiNewImage(i->width, i->height);
+	for (IWICBitmap *bitmap : *i->bitmaps) {
+		bitmap->AddRef();
+		copy->bitmaps->push_back(bitmap);
+	}
+	return copy;
+}
+
+void uiprivImageSize(uiImage *i, HDC dc, int *width, int *height)
+{
+	*width = (int) floor(i->width * GetDeviceCaps(dc, LOGPIXELSX) / 96.0 + 0.5);
+	*height = (int) floor(i->height * GetDeviceCaps(dc, LOGPIXELSY) / 96.0 + 0.5);
+	if (*width < 1) *width = 1;
+	if (*height < 1) *height = 1;
+}
+
+uiImage *uiWindowsLoadImageFromFile(const char *filename, double width, double height, HRESULT *error)
+{
+	HRESULT hr = E_INVALIDARG;
+	IWICBitmapDecoder *decoder = NULL;
+	uiImage *image = NULL;
+	GUID format;
+	UINT frames = 0;
+	if (filename == NULL || !(width > 0 && width <= 32767 && height > 0 && height <= 32767))
+		goto done;
+	if (uiprivWICFactory == NULL) {
+		hr = CO_E_NOTINITIALIZED;
+		goto done;
+	}
+	{
+		WCHAR *path = toUTF16(filename);
+		hr = uiprivWICFactory->CreateDecoderFromFilename(path, NULL, GENERIC_READ,
+			WICDecodeMetadataCacheOnLoad, &decoder);
+		uiprivFree(path);
+	}
+	if (FAILED(hr)) goto done;
+	hr = decoder->GetContainerFormat(&format);
+	if (FAILED(hr)) goto done;
+	if (!IsEqualGUID(format, GUID_ContainerFormatPng) &&
+		!IsEqualGUID(format, GUID_ContainerFormatJpeg) &&
+		!IsEqualGUID(format, GUID_ContainerFormatIco)) {
+		hr = WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
+		goto done;
+	}
+	hr = decoder->GetFrameCount(&frames);
+	if (FAILED(hr)) goto done;
+	if (frames == 0) {
+		hr = WINCODEC_ERR_BADIMAGE;
+		goto done;
+	}
+	if (!IsEqualGUID(format, GUID_ContainerFormatIco)) frames = 1;
+	image = uiNewImage(width, height);
+	for (UINT n = 0; n < frames; n++) {
+		IWICBitmapFrameDecode *frame = NULL;
+		IWICFormatConverter *converter = NULL;
+		IWICBitmap *bitmap = NULL;
+		hr = decoder->GetFrame(n, &frame);
+		if (SUCCEEDED(hr)) hr = uiprivWICFactory->CreateFormatConverter(&converter);
+		if (SUCCEEDED(hr)) hr = converter->Initialize(frame, formatForGDI,
+			WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom);
+		if (SUCCEEDED(hr)) hr = uiprivWICFactory->CreateBitmapFromSource(converter,
+			WICBitmapCacheOnLoad, &bitmap);
+		if (converter != NULL) converter->Release();
+		if (frame != NULL) frame->Release();
+		if (FAILED(hr)) break;
+		image->bitmaps->push_back(bitmap);
+	}
+done:
+	if (decoder != NULL) decoder->Release();
+	if (FAILED(hr) && image != NULL) {
+		uiFreeImage(image);
+		image = NULL;
+	}
+	if (error != NULL) *error = hr;
+	return image;
+}
+
 void uiImageAppend(uiImage *i, void *pixels, int pixelWidth, int pixelHeight, int byteStride)
 {
 	IWICBitmap *b;
@@ -181,8 +262,7 @@ IWICBitmap *uiprivImageAppropriateForDC(uiImage *i, HDC dc)
 	m.distX = INT_MAX;
 	m.distY = INT_MAX;
 	// TODO explain this
-	m.targetX = MulDiv(i->width, GetDeviceCaps(dc, LOGPIXELSX), 96);
-	m.targetY = MulDiv(i->height, GetDeviceCaps(dc, LOGPIXELSY), 96);
+	uiprivImageSize(i, dc, &m.targetX, &m.targetY);
 	m.foundLarger = false;
 	for (IWICBitmap *b : *(i->bitmaps))
 		match(b, &m);

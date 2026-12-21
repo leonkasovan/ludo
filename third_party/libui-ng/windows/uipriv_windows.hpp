@@ -75,6 +75,7 @@ extern void setExStyle(HWND hwnd, DWORD exstyle);
 extern void clientSizeToWindowSize(HWND hwnd, int *width, int *height, BOOL hasMenubar);
 extern HWND parentOf(HWND child);
 extern HWND parentToplevel(HWND child);
+extern BOOL translateMenuShortcut(HWND window, MSG *msg);
 extern void setWindowInsertAfter(HWND hwnd, HWND insertAfter);
 extern HWND getDlgItem(HWND hwnd, int id);
 extern void invalidateRect(HWND hwnd, RECT *r, BOOL erase);
@@ -174,6 +175,17 @@ extern void uiprivUninitImage(void);
 extern IWICBitmap *uiprivImageAppropriateForDC(uiImage *i, HDC dc);
 extern IWICBitmap *uiprivImageFirstBitmap(uiImage *i);
 extern HRESULT uiprivWICToGDI(IWICBitmap *b, HDC dc, int width, int height, HBITMAP *hb);
+extern uiImage *uiprivRetainImage(uiImage *i);
+extern void uiprivImageSize(uiImage *i, HDC dc, int *width, int *height);
+
+// Optional control styling.
+extern bool uiprivHighContrast(void);
+extern COLORREF uiprivParentBackground(HWND hwnd, HDC dc);
+extern D2D1_COLOR_F uiprivD2DColor(COLORREF color);
+extern void uiprivFillRoundedRect(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush,
+	D2D1_RECT_F rect, float radius, COLORREF color);
+extern BOOL uiprivLabelColors(HWND parent, HWND child, HDC dc, LRESULT *result);
+extern HBRUSH uiprivWindowBackgroundBrush(HWND hwnd);
 
 #endif
 

@@ -32,6 +32,8 @@ struct uiTable {
 	std::vector<uiprivTableColumnParams *> *columns;
 	WPARAM nColumns;
 	int backgroundColumn;
+	bool progressBarStyled;
+	uiWindowsProgressBarStyle progressBarStyle;
 	// TODO make sure replacing images while selected in the listview is even allowed
 	HIMAGELIST imagelist;
 	// TODO document all this
