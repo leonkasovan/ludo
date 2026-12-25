@@ -175,7 +175,7 @@ static int enqueue_direct_download(const char *url, const char *original_url,
         size_t header_len = strlen(headers);
 
         extract_host_lower(url, diag_host, sizeof(diag_host));
-        gui_log(LOG_INFO,
+        gui_log(LOG_DEBUG,
                 "Browser extension headers: host=%s cookies=%zu referer=%zu headers=%zu",
                 diag_host[0] ? diag_host : "(none)",
                 cookie_len,
@@ -327,7 +327,7 @@ static int handle_create_downloads(const char *id, cJSON *create_downloads,
              success_count > 0 ? "1" : "0",
              scoped_cookies_accepted ? ",\"scopedCookiesAccepted\":true" : "");
 
-    gui_log(success_count > 0 ? LOG_SUCCESS : LOG_WARNING,
+    gui_log(success_count > 0 ? LOG_INFO : LOG_WARNING,
             "Browser extension create_downloads handled %d/%d item(s)",
             success_count, total_count);
     return 1;

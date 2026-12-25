@@ -16,6 +16,8 @@ void gui_log(LogLevel level, const char *fmt, ...) {
     case LOG_SUCCESS: prefix = "OK";    out = stdout; break;
     case LOG_WARNING: prefix = "WARN";  out = stderr; break;
     case LOG_ERROR:   prefix = "ERROR"; out = stderr; break;
+    case LOG_DEBUG:   prefix = "DEBUG"; out = stdout; break;
+    case LOG_FAIL:    prefix = "FAIL";  out = stderr; break;
     default:          prefix = "LOG";   out = stderr; break;
     }
 

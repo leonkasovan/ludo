@@ -1019,7 +1019,8 @@ static void perform_download(Download *d) {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
         /* The write callback may have reopened the file to restart a transfer. */
-        if (ctx.fp) fclose(ctx.fp);
+        if (ctx.fp && fclose(ctx.fp) != 0 && res == CURLE_OK && http_code < 400)
+            res = CURLE_WRITE_ERROR;
         
         ludo_mutex_lock(&g_mgr.list_mutex);
         d->curl_handle = NULL;
@@ -1091,6 +1092,9 @@ static void perform_download(Download *d) {
             d->status.downloaded_bytes = (int64_t)st.st_size;
             d->status.total_bytes = (int64_t)st.st_size;
             ludo_mutex_unlock(&g_mgr.list_mutex);
+        } else {
+            transfer_success = 0;
+            res = CURLE_WRITE_ERROR;
         }
     }
 
@@ -2027,7 +2031,7 @@ bool download_manager_pause(int id) {
             d->status.state = DOWNLOAD_STATE_PAUSED;
             d->status.speed_bps = 0.0;
             d->stop_requested = 1;
-            gui_log(LOG_SUCCESS, "Download id=%d marked as paused", d->status.id);
+            gui_log(LOG_INFO, "Download id=%d marked as paused", d->status.id);
             result = true;
             break;
         }
@@ -2105,7 +2109,7 @@ bool download_manager_remove(int id) {
                 dispatch_final = 1;
 
                 *prev = target->next;
-                gui_log(LOG_SUCCESS, "%s removed", target->status.filename);
+                gui_log(LOG_INFO, "%s removed", target->status.filename);
                 curl_slist_free_all(target->browser_cookies);
                 free(target);
                 result = true;

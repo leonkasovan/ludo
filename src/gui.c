@@ -797,6 +797,8 @@ static const char *activity_level_label(LogLevel level) {
         case LOG_SUCCESS: return "Success";
         case LOG_WARNING: return "Warning";
         case LOG_ERROR: return "Error";
+        case LOG_DEBUG: return "Debug";
+        case LOG_FAIL: return "Fail";
         default: return "Info";
     }
 }
@@ -843,12 +845,15 @@ static uiTableValue *activity_cell(uiTableModelHandler *handler, uiTableModel *m
                 switch (entry->level) {
                     case LOG_SUCCESS: return uiNewTableValueColor(0.89, 0.97, 0.92, 1);
                     case LOG_WARNING: return uiNewTableValueColor(1, 0.94, 0.81, 1);
-                    case LOG_ERROR: return uiNewTableValueColor(1, 0.90, 0.91, 1);
+                    case LOG_ERROR:
+                    case LOG_FAIL: return uiNewTableValueColor(1, 0.90, 0.91, 1);
+                    case LOG_DEBUG: return uiNewTableValueColor(0.94, 0.94, 0.94, 1);
                     default: return uiNewTableValueColor(0.91, 0.95, 1, 1);
                 }
             }
             if (entry->level == LOG_WARNING) return uiNewTableValueColor(0.56, 0.31, 0.02, 1);
-            if (entry->level == LOG_ERROR) return uiNewTableValueColor(0.70, 0.12, 0.16, 1);
+            if (entry->level == LOG_ERROR || entry->level == LOG_FAIL)
+                return uiNewTableValueColor(0.70, 0.12, 0.16, 1);
             return NULL;
     }
     return NULL;
@@ -985,6 +990,8 @@ void gui_log(LogLevel level, const char *fmt, ...) {
         case LOG_SUCCESS: prefix = "[SUCCESS] "; break;
         case LOG_WARNING: prefix = "[WARNING] "; break;
         case LOG_ERROR:   prefix = "[ERROR]  "; break;
+        case LOG_DEBUG:   prefix = "[DEBUG]  "; break;
+        case LOG_FAIL:    prefix = "[FAIL]   "; break;
         default:          prefix = "[INFO] "; break;
     }
 
@@ -1989,9 +1996,12 @@ void gui_on_progress(const ProgressUpdate *update, void *user_data) {
             play_sound("res/sounds/start_download.wav");
         } 
         else if (prev_state != DOWNLOAD_STATE_COMPLETED && r->status.state == DOWNLOAD_STATE_COMPLETED) {
+            gui_log(LOG_SUCCESS, "Download completed: %s", r->status.filename);
             play_sound("res/sounds/complete_download.wav");
         } 
         else if (prev_state != DOWNLOAD_STATE_FAILED && r->status.state == DOWNLOAD_STATE_FAILED) {
+            if (update->error_msg[0] != '\0')
+                gui_log(LOG_FAIL, "Download failed: %s (%s)", r->status.filename, update->error_msg);
             play_sound("res/sounds/error_download.wav");
         }
     }
@@ -2248,7 +2258,7 @@ static void on_change_download_folder_clicked(uiMenuItem *sender, uiWindow *w, v
 
     char msg[1024];
     snprintf(msg, sizeof(msg), "Default output directory changed to: %s", folder);
-    gui_log(LOG_SUCCESS, "%s", msg);
+    gui_log(LOG_INFO, "%s", msg);
     uiFreeText(folder);
 }
 

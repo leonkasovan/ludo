@@ -1392,7 +1392,7 @@ ludo.logError("Failed to parse response from API")
 
 ### 6.5 `ludo.logSuccess(msg)`
 
-Log a success message to the Activity Log panel.
+Log an Info message to the Activity Log panel. The download manager uses the Success level when a download completes and the file is saved.
 
 **Parameters:**
 - `msg` (string) — The success message.

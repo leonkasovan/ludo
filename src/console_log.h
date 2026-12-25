@@ -8,7 +8,9 @@ typedef enum {
     LOG_INFO    = 0,
     LOG_SUCCESS = 1,
     LOG_WARNING = 2,
-    LOG_ERROR   = 3
+    LOG_ERROR   = 3,
+    LOG_DEBUG   = 4,
+    LOG_FAIL    = 5
 } LogLevel;
 
 void gui_log(LogLevel level, const char *fmt, ...);
