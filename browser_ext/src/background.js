@@ -277,9 +277,18 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 async function cookiesFor(url) {
     try {
         const list = await chrome.cookies.getAll({ url });
-        return list.map((c) => c.name + '=' + c.value).join('; ');
+        return list.filter((c) => !c.partitionKey).map((c) => ({
+            domain: c.domain,
+            hostOnly: c.hostOnly,
+            path: c.path,
+            secure: c.secure,
+            session: c.session,
+            expirationDate: c.expirationDate,
+            name: c.name,
+            value: c.value
+        }));
     } catch (e) {
-        return '';
+        return [];
     }
 }
 
@@ -325,12 +334,12 @@ chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
             return null;
         }
 
-        const cookie = await cookiesFor(item.url);
+        const cookies = await cookiesFor(item.url);
         const r = await createDownloads([item.url], {
             userAgent: item.userAgent || '',
             httpReferer: documentUrl,
             documentUrl: documentUrl,
-            httpCookies: cookie,
+            httpCookieRecords: cookies,
             /* Takeover: this copy is cancelled once Ludo acknowledges, so the
              * URL must go straight to a download, never to a plugin that only
              * queues the page. */
@@ -339,7 +348,8 @@ chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
 
         /* Only an explicit result "1" counts as acceptance. Anything else —
          * timeout, host missing, GUI refused — hands the download back. */
-        if (!r || !r.ok) return null;
+        if (!r || !r.ok || (cookies.length && r.raw?.scopedCookiesAccepted !== true))
+            return null;
 
         return { takenOver: true };
     })().then((decision) => {

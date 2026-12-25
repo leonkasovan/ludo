@@ -51,6 +51,111 @@ static bool cookie_field(const char *value, const char *forbidden) {
     return true;
 }
 
+static const char *const public_suffix_rules[] = {
+#include "public_suffix_rules.inc"
+};
+
+static int compare_suffix_rule(const void *key, const void *entry) {
+    return strcmp(key, *(const char *const *)entry);
+}
+
+static bool has_suffix_rule(const char *rule) {
+    return bsearch(rule, public_suffix_rules,
+                   sizeof(public_suffix_rules) / sizeof(public_suffix_rules[0]),
+                   sizeof(public_suffix_rules[0]), compare_suffix_rule) != NULL;
+}
+
+static bool is_public_suffix(const char *domain) {
+    const char *dot = strchr(domain, '.');
+    if (!dot) return true; /* Default PSL rule is "*". */
+    char rule[256];
+    snprintf(rule, sizeof(rule), "!%s", domain);
+    if (has_suffix_rule(rule)) return false;
+    snprintf(rule, sizeof(rule), "*%s", dot);
+    return has_suffix_rule(domain) || has_suffix_rule(rule);
+}
+
+bool cookie_source_browser_records(const char *url, const cJSON *cookies,
+                                   struct curl_slist **records) {
+    *records = NULL;
+    if (!cJSON_IsArray(cookies)) return false;
+
+    CURLU *parsed = curl_url();
+    if (!parsed) return false;
+    char *host = NULL;
+    char *scheme = NULL;
+    bool ok = curl_url_set(parsed, CURLUPART_URL, url, 0) == CURLUE_OK &&
+              curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+              curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+              (!strcmp(scheme, "http") || !strcmp(scheme, "https"));
+    if (ok) {
+        for (char *p = host; *p; p++)
+            if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+    }
+
+    const cJSON *cookie;
+    cJSON_ArrayForEach(cookie, cookies) {
+        if (!ok) break;
+        const char *domain = json_string(cookie, "domain");
+        const char *path = json_string(cookie, "path");
+        const char *name = json_string(cookie, "name");
+        const char *value = json_string(cookie, "value");
+        const cJSON *host_only = cJSON_GetObjectItemCaseSensitive(cookie, "hostOnly");
+        const cJSON *secure = cJSON_GetObjectItemCaseSensitive(cookie, "secure");
+        const cJSON *session = cJSON_GetObjectItemCaseSensitive(cookie, "session");
+        const cJSON *expiration = cJSON_GetObjectItemCaseSensitive(cookie, "expirationDate");
+
+        if (domain && domain[0] == '.') domain++;
+        if (!domain || !*domain || strlen(domain) > 253 ||
+            !cJSON_IsBool(host_only) || !cJSON_IsBool(secure) ||
+            !cJSON_IsBool(session) || cJSON_GetObjectItemCaseSensitive(cookie, "partitionKey") ||
+            !path || path[0] != '/' || !cookie_field(path, "") ||
+            !cookie_field(name, " =;,") || !*name || !cookie_field(value, ";,") ||
+            (!cJSON_IsTrue(session) && !cJSON_IsNumber(expiration)))
+            continue;
+
+        bool subdomains = cJSON_IsFalse(host_only);
+        bool exact = strcmp(host, domain) == 0;
+        size_t host_len = strlen(host), domain_len = strlen(domain);
+        bool parent = host_len > domain_len && host[host_len - domain_len - 1] == '.' &&
+                      strcmp(host + host_len - domain_len, domain) == 0;
+        if ((!exact && !(subdomains && parent)) ||
+            (subdomains &&
+             (strspn(domain, ".-0123456789abcdefghijklmnopqrstuvwxyz") != domain_len ||
+              domain[domain_len - 1] == '.' || is_public_suffix(domain))))
+            continue;
+
+        double expires = cJSON_IsTrue(session) ? 0 : expiration->valuedouble;
+        if (!cJSON_IsTrue(session) && !(expires >= 1 && expires <= 253402300799.0))
+            continue;
+        if (domain[0] == '[' && domain[domain_len - 1] == ']') {
+            domain++;
+            domain_len -= 2;
+        }
+        char line[5000];
+        int len = snprintf(line, sizeof(line), "%.*s\t%s\t%s\t%s\t%lld\t%s\t%s",
+                           (int)domain_len, domain, subdomains ? "TRUE" : "FALSE", path,
+                           cJSON_IsTrue(secure) ? "TRUE" : "FALSE", (long long)expires,
+                           name, value);
+        if (len <= 0 || (size_t)len >= sizeof(line)) continue;
+        struct curl_slist *next = curl_slist_append(*records, line);
+        if (!next) {
+            ok = false;
+            break;
+        }
+        *records = next;
+    }
+    curl_free(host);
+    curl_free(scheme);
+    curl_url_cleanup(parsed);
+    if (!*records && cJSON_GetArraySize(cookies) != 0) ok = false;
+    if (!ok) {
+        curl_slist_free_all(*records);
+        *records = NULL;
+    }
+    return ok;
+}
+
 static bool load_json_cookies(CURL *curl, char *buf, size_t len) {
     cJSON *root = cJSON_ParseWithLengthOpts(buf, len, NULL, true);
     const cJSON *cookies = cJSON_IsArray(root) ? root :

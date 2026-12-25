@@ -1007,7 +1007,14 @@ static void perform_download(Download *d) {
                 curl_easy_setopt(curl, CURLOPT_HTTPHEADER, extra_hdrs);
         }
 
-        res = curl_easy_perform(curl);
+        res = CURLE_OK;
+        if (d->browser_cookies) {
+            res = curl_easy_setopt(curl, CURLOPT_COOKIELIST, "ALL");
+            for (const struct curl_slist *cookie = d->browser_cookies;
+                 cookie && res == CURLE_OK; cookie = cookie->next)
+                res = curl_easy_setopt(curl, CURLOPT_COOKIELIST, cookie->data);
+        }
+        if (res == CURLE_OK) res = curl_easy_perform(curl);
         if (extra_hdrs) { curl_slist_free_all(extra_hdrs); extra_hdrs = NULL; }
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -1563,6 +1570,7 @@ static int collect_removed_download(int id) {
     ludo_mutex_unlock(&g_mgr.list_mutex);
 
     if (victim) {
+        curl_slist_free_all(victim->browser_cookies);
         free(victim);
         gui_dispatch_update(&upd);
         return 1;
@@ -1785,6 +1793,7 @@ void download_manager_shutdown(void) {
     Download *it = g_mgr.list;
     while (it) {
         Download *next = it->next;
+        curl_slist_free_all(it->browser_cookies);
         free(it);
         it = next;
     }
@@ -1881,11 +1890,12 @@ static void url_normalize(const char *src, char *dst, size_t dst_sz) {
     dst[dst_pos] = '\0';
 }
 
-int download_manager_add(const char *url, const char *output_dir, DownloadMode mode,
-                         const char *original_url, const char *hint_filename,
-                         const char *extra_headers, const char *post_data,
-                         const CookieSource *cookies,
-                         DownloadAddResult *result)
+static int download_manager_add_impl(const char *url, const char *output_dir,
+                                     DownloadMode mode, const char *original_url,
+                                     const char *hint_filename, const char *extra_headers,
+                                     const char *post_data, const CookieSource *cookies,
+                                     struct curl_slist *browser_cookies,
+                                     DownloadAddResult *result)
 {
     (void)mode; /* DOWNLOAD_NOW vs DOWNLOAD_QUEUE handled via queue order */
     Download *d;
@@ -1893,14 +1903,21 @@ int download_manager_add(const char *url, const char *output_dir, DownloadMode m
     ProgressUpdate upd;
 
     if (result) memset(result, 0, sizeof(*result));
-    if (!url || url[0] == '\0') return -1;
+    if (!url || url[0] == '\0') {
+        curl_slist_free_all(browser_cookies);
+        return -1;
+    }
 
     d = (Download *)calloc(1, sizeof(Download));
-    if (!d) return -1;
+    if (!d) {
+        curl_slist_free_all(browser_cookies);
+        return -1;
+    }
 
     ludo_mutex_lock(&g_mgr.list_mutex);
     if (g_mgr.shutting_down) {
         ludo_mutex_unlock(&g_mgr.list_mutex);
+        curl_slist_free_all(browser_cookies);
         free(d);
         return -1;
     }
@@ -1933,6 +1950,7 @@ int download_manager_add(const char *url, const char *output_dir, DownloadMode m
     if (post_data && post_data[0] != '\0')
         strncpy(d->post_data, post_data, sizeof(d->post_data) - 1);
     if (cookies) d->cookies = *cookies;
+    d->browser_cookies = browser_cookies;
     d->status.state = DOWNLOAD_STATE_QUEUED;
     d->status.start_time = time(NULL);
     d->next = g_mgr.list;
@@ -1983,6 +2001,22 @@ int download_manager_add(const char *url, const char *output_dir, DownloadMode m
     strncpy(task.output_dir, d->output_dir, sizeof(task.output_dir) - 1);
     task_queue_push_task(&g_mgr.queue, &task);
     return d->status.id;
+}
+
+int download_manager_add(const char *url, const char *output_dir, DownloadMode mode,
+                         const char *original_url, const char *hint_filename,
+                         const char *extra_headers, const char *post_data,
+                         const CookieSource *cookies, DownloadAddResult *result) {
+    return download_manager_add_impl(url, output_dir, mode, original_url, hint_filename,
+                                     extra_headers, post_data, cookies, NULL, result);
+}
+
+int download_manager_add_browser(const char *url, const char *original_url,
+                                 const char *extra_headers, const char *post_data,
+                                 struct curl_slist *browser_cookies) {
+    return download_manager_add_impl(url, download_manager_get_output_dir(), DOWNLOAD_NOW,
+                                     original_url, NULL, extra_headers, post_data, NULL,
+                                     browser_cookies, NULL);
 }
 
 bool download_manager_pause(int id) {
@@ -2072,6 +2106,7 @@ bool download_manager_remove(int id) {
 
                 *prev = target->next;
                 gui_log(LOG_SUCCESS, "%s removed", target->status.filename);
+                curl_slist_free_all(target->browser_cookies);
                 free(target);
                 result = true;
             }

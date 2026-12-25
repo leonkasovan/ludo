@@ -67,6 +67,7 @@ struct Download {
     char             extra_headers[4096]; /* optional "Name: Value\n" pairs appended to GET request */
     char             post_data[4096];     /* optional POST body for intercepted browser downloads */
     CookieSource     cookies;            /* cookie file reference copied at enqueue */
+    struct curl_slist *browser_cookies;   /* scoped records, kept only in memory */
     Download        *next;
 };
 
@@ -117,6 +118,10 @@ int  download_manager_add(const char *url, const char *output_dir, DownloadMode 
                            const char *extra_headers, const char *post_data,
                            const CookieSource *cookies,
                            DownloadAddResult *result);
+/* Takes ownership of browser_cookies, including on failure. */
+int download_manager_add_browser(const char *url, const char *original_url,
+                                 const char *extra_headers, const char *post_data,
+                                 struct curl_slist *browser_cookies);
 
 /* Pause / resume / remove — may be called from the GUI thread */
 bool download_manager_pause(int id);

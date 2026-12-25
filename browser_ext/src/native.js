@@ -145,6 +145,7 @@ function createDownloads(urls, options) {
             httpCookies: opt.httpCookies || ''
         };
         if (opt.httpPostData) item.httpPostData = opt.httpPostData;
+        if (opt.httpCookieRecords?.length) item.httpCookieRecords = opt.httpCookieRecords;
         return item;
     });
 

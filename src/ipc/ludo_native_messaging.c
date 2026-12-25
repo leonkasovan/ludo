@@ -144,9 +144,17 @@ static int enqueue_direct_download(const char *url, const char *original_url,
                                    const char *http_cookies,
                                    const char *user_agent,
                                    const char *document_url,
-                                   const char *post_data) {
+                                   const char *post_data,
+                                   const cJSON *http_cookie_records) {
     char headers[4096] = {0};
     int id;
+    struct curl_slist *browser_cookies = NULL;
+
+    if (http_cookie_records &&
+        !cookie_source_browser_records(url, http_cookie_records, &browser_cookies)) {
+        gui_log(LOG_WARNING, "Browser download rejected: invalid cookie records.");
+        return 0;
+    }
 
     if ((!http_referer || http_referer[0] == '\0') &&
         document_url && document_url[0] != '\0') {
@@ -154,20 +162,48 @@ static int enqueue_direct_download(const char *url, const char *original_url,
     }
 
     append_header_line(headers, sizeof(headers), "Referer", http_referer);
-    append_header_line(headers, sizeof(headers), "Cookie", http_cookies);
+    if (!http_cookie_records)
+        append_header_line(headers, sizeof(headers), "Cookie", http_cookies);
     append_header_line(headers, sizeof(headers), "User-Agent", user_agent);
 
-    id = download_manager_add(
-        url,
-        download_manager_get_output_dir(),
-        DOWNLOAD_NOW,
-        original_url && original_url[0] ? original_url : NULL,
-        NULL,
-        headers[0] ? headers : NULL,
-        post_data && post_data[0] ? post_data : NULL,
-        NULL,  /* cookie_file */
-        NULL   /* result */
-    );
+    /* Diagnostic: the extension collects cookies for the URL it hands over, so
+     * this shows whether a Cookie header arrived and how big it is. Compare the
+     * received length with what the browser holds to spot truncation. */
+    {
+        char diag_host[256];
+        size_t cookie_len = http_cookies ? strlen(http_cookies) : 0;
+        size_t header_len = strlen(headers);
+
+        extract_host_lower(url, diag_host, sizeof(diag_host));
+        gui_log(LOG_INFO,
+                "Browser extension headers: host=%s cookies=%zu referer=%zu headers=%zu",
+                diag_host[0] ? diag_host : "(none)",
+                cookie_len,
+                http_referer ? strlen(http_referer) : 0,
+                header_len);
+    }
+
+    if (http_cookie_records) {
+        id = download_manager_add_browser(
+            url,
+            original_url && original_url[0] ? original_url : NULL,
+            headers[0] ? headers : NULL,
+            post_data && post_data[0] ? post_data : NULL,
+            browser_cookies
+        );
+    } else {
+        id = download_manager_add(
+            url,
+            download_manager_get_output_dir(),
+            DOWNLOAD_NOW,
+            original_url && original_url[0] ? original_url : NULL,
+            NULL,
+            headers[0] ? headers : NULL,
+            post_data && post_data[0] ? post_data : NULL,
+            NULL,  /* cookie_file */
+            NULL   /* result */
+        );
+    }
     if (id > 0) {
         gui_log(LOG_INFO, "Browser extension added direct download #%d: %s", id, url);
         return 1;
@@ -213,6 +249,7 @@ static int handle_create_downloads(const char *id, cJSON *create_downloads,
                                    char *response, size_t response_sz) {
     cJSON *downloads_array;
     int success_count = 0;
+    int scoped_cookies_accepted = 0;
     int total_count = 0;
     char caught_flag[16] = {0};
     int catched_downloads = 0;
@@ -236,7 +273,7 @@ static int handle_create_downloads(const char *id, cJSON *create_downloads,
         char url[4096] = {0};
         char original_url[4096] = {0};
         char http_referer[4096] = {0};
-        char http_cookies[4096] = {0};
+        char http_cookies[8192] = {0};
         char user_agent[1024] = {0};
         char document_url[4096] = {0};
         char post_data[4096] = {0};
@@ -270,10 +307,13 @@ static int handle_create_downloads(const char *id, cJSON *create_downloads,
         if (should_route_plugin) {
             added = route_url_to_plugin_worker(url, "video/page URL");
         } else {
+            const cJSON *records = cJSON_GetObjectItemCaseSensitive(download_obj,
+                                                                    "httpCookieRecords");
             added = enqueue_direct_download(url, original_url,
                                             http_referer, http_cookies,
                                             user_agent, document_url,
-                                            post_data);
+                                            post_data, records);
+            if (added && records) scoped_cookies_accepted = 1;
         }
 
         if (added)
@@ -281,10 +321,11 @@ static int handle_create_downloads(const char *id, cJSON *create_downloads,
     }
 
     snprintf(response, response_sz,
-             "{\"id\":\"%s\",\"error\":\"%s\",\"result\":\"%s\"}",
+             "{\"id\":\"%s\",\"error\":\"%s\",\"result\":\"%s\"%s}",
              id ? id : "",
              success_count > 0 ? "" : "no_downloads_added",
-             success_count > 0 ? "1" : "0");
+             success_count > 0 ? "1" : "0",
+             scoped_cookies_accepted ? ",\"scopedCookiesAccepted\":true" : "");
 
     gui_log(success_count > 0 ? LOG_SUCCESS : LOG_WARNING,
             "Browser extension create_downloads handled %d/%d item(s)",
